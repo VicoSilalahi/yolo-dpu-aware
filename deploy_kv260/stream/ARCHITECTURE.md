@@ -153,8 +153,9 @@ flowchart TD
 ```mermaid
 flowchart TD
     IN([SourceConfig]) --> FAC["make_frame_source()"]
-    FAC -->|camera index / video file / GStreamer| VCAP["VideoCaptureSource<br/>(OpenCV VideoCapture)"]
-    FAC -->|RealSense enabled & HAVE_REALSENSE| RS["RealSenseSource<br/>(librealsense2 pipeline)"]
+    FAC --> SRC_DEC{"RealSense enabled<br/>& HAVE_REALSENSE?"}
+    SRC_DEC -->|No| VCAP["VideoCaptureSource<br/>(OpenCV VideoCapture)"]
+    SRC_DEC -->|Yes| RS["RealSenseSource<br/>(librealsense2 pipeline)"]
     VCAP --> NEXT{"next(VideoFrame&)"}
     RS --> NEXT
     NEXT -->|frame available| OK(["Return true<br/>(frame.bgr + timestamp_ms)"])
@@ -193,8 +194,9 @@ flowchart TD
 flowchart TD
     IN(["OutputConfig"]) --> FAC["make_result_sink()"]
     FAC --> COMP["CompositeSink"]
-    COMP -->|always / stdout| NDJSON["NdjsonSink"]
-    COMP -->|ZMQ enabled & HAVE_ZMQ| ZMQ["ZmqPubSink"]
+    COMP --> NDJSON["NdjsonSink"]
+    COMP --> ZMQ_DEC{"ZMQ enabled<br/>& HAVE_ZMQ?"}
+    ZMQ_DEC -->|Yes| ZMQ["ZmqPubSink"]
 
     PUB(["publish(FrameResult)"]) --> COMP
     NDJSON --> SER["json_serializer::to_json()"]
