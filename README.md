@@ -577,3 +577,18 @@ Defect datasets used by the crack and crack + spalling models:
 ## License
 
 The modified Ultralytics source is distributed under **AGPL-3.0**. See `LICENSE`.
+
+---
+
+## End-to-End Workflow (`.pt` -> `.xmodel` -> KV260)
+
+```mermaid
+flowchart LR
+    PT["1. Train / Fine-tune<br/>train.py -> best.pt"]
+    QUANT["2. INT8 Quantize<br/>quantize_pytorch.py (Vitis AI 3.5)<br/>-> SegmentationModel_int.xmodel"]
+    COMP["3. Compile for DPU<br/>vai_c_xir (Vitis AI 2.5 + arch JSON)<br/>-> *_kv260_b3136/b4096.xmodel"]
+    BUILD["4. Build on KV260<br/>cd deploy_kv260 && make stream"]
+    RUN["5. Run on KV260<br/>./run_kv260_stream --model ..."]
+
+    PT --> QUANT --> COMP --> BUILD --> RUN
+```
