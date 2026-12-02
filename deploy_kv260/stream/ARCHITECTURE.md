@@ -1,0 +1,108 @@
+# `kv260::stream` Block Diagram
+
+## Level 0 — System Context
+
+- **Inputs:** CLI flags, `.xmodel`, Video / Camera / RealSense frames
+- **System:** `kv260::stream` (`stream/app/main.cpp`)
+- **Outputs:** NDJSON stdout, ZeroMQ PUB, periodic `[report]`, fault snapshots, annotated video, UDP stream
+
+---
+
+## Level 1 — System Pipeline
+
+Synchronous, single-threaded per-frame loop orchestrated by `StreamApp::run()` (`stream/src/app/stream_app.cpp`).
+
+```mermaid
+flowchart LR
+    IN["Inputs<br/>(CLI args, .xmodel,<br/>Video / Camera / RealSense)"]
+    CLI["CLI Parser<br/>(app/cli)"]
+    SRC["FrameSource<br/>(input/)"]
+    DPU["DpuEngine<br/>(model/)"]
+    TRK["TrackingStage<br/>(tracking/, optional)"]
+    SINK["ResultSink<br/>(output/)"]
+    ART["ArtifactPipeline<br/>(artifacts/ + render/)"]
+    OUT["Outputs<br/>(NDJSON, ZMQ, Snapshots,<br/>Video, UDP, Report)"]
+
+    IN --> CLI
+    CLI -->|StreamConfig| SRC
+    CLI -->|StreamConfig| DPU
+    CLI -->|StreamConfig| TRK
+    CLI -->|StreamConfig| SINK
+    CLI -->|StreamConfig| ART
+
+    SRC -->|VideoFrame| DPU
+    DPU -->|FrameResult: detections + timing| TRK
+    TRK -->|FrameResult + track_id + unique_total| SINK
+    DPU -.->|if tracker disabled| SINK
+    TRK -->|FrameResult| ART
+    SRC -->|frame.bgr| ART
+
+    SINK --> OUT
+    ART --> OUT
+```
+
+---
+
+## Level 2 — Subsystem Internals
+
+Breakdown of each Level 1 block into its concrete modules under `stream/src/`.
+
+```mermaid
+flowchart TB
+    subgraph INPUT["1. FrameSource (src/input/)"]
+        direction TB
+        F_FAC["make_frame_source()"]
+        V_SRC["VideoCaptureSource<br/>(file / V4L2 / GStreamer)"]
+        R_SRC["RealSenseSource<br/>(optional HAVE_REALSENSE)"]
+        F_FAC --> V_SRC
+        F_FAC --> R_SRC
+    end
+
+    subgraph MODEL["2. DpuEngine (src/model/)"]
+        direction TB
+        LB["letterbox.hpp<br/>(resize + pad)"]
+        VART["DpuEngine (XIR / VART)<br/>(quantize + DPU execute)"]
+        DEC["seg_decoder<br/>(DFL box + NMS + proto mask)"]
+        LB --> VART --> DEC
+    end
+
+    subgraph TRACK["3. TrackingStage (src/tracking/)"]
+        direction TB
+        BT["ByteTracker<br/>(byte_tracker.hpp)"]
+        PRES["Mask & Area Preservation<br/>+ unique_total"]
+        BT --> PRES
+    end
+
+    subgraph OUTPUT["4. ResultSink (src/output/)"]
+        direction TB
+        S_FAC["make_result_sink()"]
+        JSON["json_serializer"]
+        NDJSON["NdjsonSink (stdout)"]
+        ZMQ["ZmqPubSink (HAVE_ZMQ)"]
+        COMP["CompositeSink"]
+        S_FAC --> COMP
+        COMP --> NDJSON
+        COMP --> ZMQ
+        NDJSON --> JSON
+        ZMQ --> JSON
+    end
+
+    subgraph ARTIFACTS["5. ArtifactPipeline & Render (src/artifacts/, src/render/)"]
+        direction TB
+        GATE{"need_annotated?"}
+        ANN["AnnotationRenderer<br/>(annotator)"]
+        SNAP["Fault Snapshots<br/>(.jpg + _mask.png)"]
+        VID["VideoWriter<br/>(save-video)"]
+        UDP["UDP GStreamer<br/>(rate-limited)"]
+        GATE -->|yes| ANN
+        ANN --> SNAP
+        ANN --> VID
+        ANN --> UDP
+    end
+
+    INPUT -->|VideoFrame| MODEL
+    MODEL -->|detections + timing| TRACK
+    TRACK -->|FrameResult| OUTPUT
+    TRACK -->|FrameResult| ARTIFACTS
+    INPUT -->|frame.bgr| ARTIFACTS
+```

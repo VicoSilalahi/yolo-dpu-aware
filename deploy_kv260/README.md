@@ -7,10 +7,13 @@ fallbacks.
 | File | Purpose |
 | :--- | :--- |
 | `run_kv260_dpu.cpp` | Single-image VART/XIR runner with DFL decode, NMS, masks, timing, and annotated JPEG output |
-| `run_kv260_stream.cpp` | Streaming 2-class (`crack`, `spalling`) runner for video/camera/RealSense + NDJSON/ZeroMQ output |
-| `byte_tracker.hpp` | Lightweight ByteTrack-style unique defect tracker (`--track`) |
+| `stream/` | Modularized streaming runner: static library (`build/stream/libkv260stream.a`) + thin `run_kv260_stream` app |
+| `stream/include/kv260/stream/` | Public interfaces (`core`, `config`, `frame_source`, `dpu_engine`, `tracking_stage`, `result_sink`, `artifacts`, `stream_app`, `byte_tracker`) |
+| `stream/src/` | Implementation modules (`input`, `model`, `tracking`, `output`, `render`, `artifacts`, `app`) |
+| `byte_tracker.hpp` | Forwarding header; implementation moved to `stream/include/kv260/stream/byte_tracker.hpp` |
 | `bringup.sh` | Loads `kv260-smartcam` (B3136) or `kv260-benchmark-b4096` (B4096) and launches `xilinx/smartcam:2022.1` |
-| `Makefile` | Builds `run_kv260_dpu` (`make`) and `run_kv260_stream` (`make stream`) |
+| `Makefile` | Builds `run_kv260_dpu` (`make`), `run_kv260_stream` (`make stream`) and pure-module tests (`make stream-test`) |
+| `old/` | Archived originals, including `run_kv260_stream.cpp` and `run_kv260_stream.original.cpp` |
 | `run_kv260_dpu.py` | Lightweight raw-tensor sanity runner |
 | `postprocess_b3136.py` | Standalone Python DFL/NMS/mask decoder |
 
@@ -45,9 +48,23 @@ cd /workspace
 apt-get update && apt-get install -y g++ make pkg-config libopencv-dev libgoogle-glog-dev
 make clean && make
 make stream
+make stream-test   # pure modules only; no VART/XIR or /dev/dpu required
 # Optional RealSense + ZeroMQ PUB support:
 # make stream USE_REALSENSE=1 USE_ZMQ=1
 ```
+
+To rebuild the streaming runner after toggling `USE_REALSENSE`/`USE_ZMQ`, just
+re-run `make stream`; the Makefile stores the feature flags in
+`build/stream/.flags` and recompiles the affected objects automatically.
+
+The streaming target is built as an object tree under `build/stream/obj`,
+archived into `build/stream/libkv260stream.a`, and linked against the thin
+`stream/app/main.cpp` object to produce `./run_kv260_stream`.
+
+> **Note:** `run_kv260_dpu.cpp` is currently absent from this directory (only
+> the archived copy under `old/` exists), so `make`/`make inspect` cannot build
+> `run_kv260_dpu` until that source is restored. `make stream` and
+> `make stream-test` do not depend on it.
 
 You only need to install those build packages once; the compiled `run_kv260_dpu`
 binary is saved in `~/deploy_kv260` on the host and persists across container
@@ -104,12 +121,27 @@ Observed hardware benchmarks (KV260, `test.jpg`):
 
 ## Streaming 2-class runner (`run_kv260_stream`)
 
-`run_kv260_stream.cpp` + `byte_tracker.hpp` implement a decoupled, zero-allocation streaming pipeline for `crack` and `spalling`:
+The streaming runner is implemented under `stream/` in the `kv260::stream`
+namespace as a small static library plus a thin executable. The original
+single-file source is archived at `old/run_kv260_stream.cpp` (the untouched
+pre-refactor backup remains `old/run_kv260_stream.original.cpp`).
 
-- **`FrameSource`**: `VideoCaptureSource` (`.mp4`, image directory/glob, V4L2 camera index) and optional `RealSenseSource` (`--source realsense` with `USE_REALSENSE=1`).
-- **`DpuPipeline`**: Pre-allocated VART/XIR buffers, 2-class DFL + `coeffs × proto` mask decode, exact mask `area_px`.
-- **`ByteTracker` (`--track`)**: 2-stage same-class IoU + velocity tracker assigning persistent `track_id`, `is_new_unique`, and `unique_total`.
-- **`ResultSink`**: Per-frame NDJSON to `stdout` (or `--zmq-pub tcp://*:5555` with `USE_ZMQ=1`, sending multipart `[JSON, mask_png_0, ...]` on new unique faults or every frame with `--export-masks`), `--no-json --report-interval 1.0` for low-overhead 1s summaries over UART, `--save-snapshots <dir>` (annotated JPEG + lossless mask PNG on `is_new_unique`), `--stream-udp <host:port>` (`--stream-scale 0.5 --stream-fps 10` MJPEG/RTP stream), and optional `--save-video out.mp4`.
+Data flow is single-threaded and uses pre-allocated DPU buffers:
+
+```text
+FrameSource::next(VideoFrame)
+  -> DpuEngine::infer (letterbox, quantize, VART execute, DFL/NMS/proto decode)
+  -> TrackingStage::update (optional ByteTrack, mask/area preservation)
+  -> ResultSink::publish (NDJSON stdout, optional ZMQ multipart JSON + mask PNGs)
+  -> ArtifactPipeline::write (snapshots, --save-video, --stream-udp)
+```
+
+- **Input** (`frame_source.hpp`, `src/input/`): `VideoCaptureSource` (`.mp4`, image directory/glob, V4L2 camera index) and optional `RealSenseSource` (`--source realsense` with `USE_REALSENSE=1`).
+- **Model** (`dpu_engine.hpp`, `src/model/`): `DpuEngine` owns the XIR graph, VART runner and pre-allocated buffers; `seg_decoder` is a pure DFL/NMS/proto-mask decoder with the original output mapping and detection ordering.
+- **Tracking** (`tracking_stage.hpp`, `src/tracking/`): `TrackingStage` wraps `ByteTracker` (`--track`) and keeps the original mask/area preservation and `unique_total` logic.
+- **Output** (`result_sink.hpp`, `src/output/`): per-frame NDJSON to `stdout` (or `--zmq-pub tcp://*:5555` with `USE_ZMQ=1`, sending multipart `[JSON, mask_png_0, ...]` on new unique faults or every frame with `--export-masks`).
+- **Artifacts** (`artifacts.hpp`, `src/artifacts/`): `--save-snapshots <dir>` (annotated JPEG + lossless mask PNG on `is_new_unique`), `--stream-udp <host:port>` (`--stream-scale 0.5 --stream-fps 10` MJPEG/RTP stream) and optional `--save-video out.mp4`; annotations are rendered only when needed.
+- **Reports**: `--no-json --report-interval 1.0` keeps the low-overhead periodic summary on `stdout`.
 
 ```bash
 # Bring up B4096 + container on host:
