@@ -143,3 +143,84 @@ flowchart TD
     ANN_RUN --> ART_WRITE
     ART_WRITE --> LOOP
 ```
+
+---
+
+## Level 2 — Subsystem Flowcharts
+
+### 1. FrameSource (`src/input/`)
+
+```mermaid
+flowchart TD
+    IN([SourceConfig]) --> FAC["make_frame_source()"]
+    FAC -->|camera index / video file / GStreamer| VCAP["VideoCaptureSource<br/>(OpenCV VideoCapture)"]
+    FAC -->|RealSense enabled & HAVE_REALSENSE| RS["RealSenseSource<br/>(librealsense2 pipeline)"]
+    VCAP --> NEXT{"next(VideoFrame&)"}
+    RS --> NEXT
+    NEXT -->|frame available| OK(["Return true<br/>(frame.bgr + timestamp_ms)"])
+    NEXT -->|EOF / error| EOF(["Return false"])
+```
+
+### 2. DpuEngine (`src/model/`)
+
+```mermaid
+flowchart TD
+    IN(["frame.bgr + InferenceConfig"]) --> LB["letterbox()<br/>Resize & pad to DPU input shape"]
+    LB --> QUANT["Quantize input tensor<br/>(input scale)"]
+    QUANT --> EXEC["VART Runner execute_async()<br/>+ wait()"]
+    EXEC --> DEQUANT["Dequantize output tensors<br/>(detection + proto heads)"]
+    DEQUANT --> DFL["seg_decoder: DFL box decode<br/>+ class score filter"]
+    DFL --> NMS["seg_decoder: NMS"]
+    NMS --> MASK["seg_decoder: proto-mask decode<br/>& crop to box"]
+    MASK --> OUT(["detections + FrameTiming"])
+```
+
+### 3. TrackingStage (`src/tracking/`)
+
+```mermaid
+flowchart TD
+    IN(["FrameResult (raw detections)"]) --> BT["ByteTracker::update()<br/>(Kalman predict + IoU association)"]
+    BT --> LOOP{"For each active track"}
+    LOOP -->|match raw detection| PRES["Copy mask & area<br/>from matched raw detection"]
+    PRES --> UNIQ["Update unique_total<br/>(seen track IDs)"]
+    UNIQ --> LOOP
+    LOOP -->|done| OUT(["FrameResult<br/>(with track_id + unique_total)"])
+```
+
+### 4. ResultSink (`src/output/`)
+
+```mermaid
+flowchart TD
+    IN(["OutputConfig"]) --> FAC["make_result_sink()"]
+    FAC --> COMP["CompositeSink"]
+    COMP -->|always / stdout| NDJSON["NdjsonSink"]
+    COMP -->|ZMQ enabled & HAVE_ZMQ| ZMQ["ZmqPubSink"]
+
+    PUB(["publish(FrameResult)"]) --> COMP
+    NDJSON --> SER["json_serializer::to_json()"]
+    ZMQ --> SER
+    SER --> STDOUT(["Write NDJSON line to stdout"])
+    SER --> ZMQPUB(["Send multipart ZMQ PUB message"])
+```
+
+### 5. ArtifactPipeline & Render (`src/artifacts/`, `src/render/`)
+
+```mermaid
+flowchart TD
+    IN(["frame.bgr + FrameResult"]) --> GATE{"need_annotated?<br/>(save-video / stream-udp /<br/>new unique fault snapshot)"}
+    GATE -->|Yes| ANN["AnnotationRenderer::render()<br/>(boxes, masks, track IDs, HUD)"]
+    GATE -->|No| SKIP(["Return (no-op)"])
+
+    ANN --> SNAP_CHK{"New unique track_id<br/>& snapshots enabled?"}
+    SNAP_CHK -->|Yes| SNAP["Write fault_<id>_<class>.jpg<br/>+ _mask.png"]
+    SNAP_CHK -->|No| VID_CHK
+    SNAP --> VID_CHK{"save-video enabled?"}
+
+    VID_CHK -->|Yes| VID["Lazy-open VideoWriter<br/>& write annotated frame"]
+    VID_CHK -->|No| UDP_CHK
+    VID --> UDP_CHK{"stream-udp enabled<br/>& rate-limit elapsed?"}
+
+    UDP_CHK -->|Yes| UDP["Lazy-open GStreamer UDP<br/>& push annotated frame"]
+    UDP_CHK -->|No| DONE(["Done"])
+    UDP --> DONE
+```
