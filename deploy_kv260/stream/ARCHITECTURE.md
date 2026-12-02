@@ -106,3 +106,40 @@ flowchart TB
     TRACK -->|FrameResult| ARTIFACTS
     INPUT -->|frame.bgr| ARTIFACTS
 ```
+
+---
+
+## Runtime Execution Flowchart (Level 1.5 — Startup & Per-Frame Loop)
+
+Shows the control flow in `main()` (`stream/app/main.cpp`) and `StreamApp::run()` (`stream/src/app/stream_app.cpp`), including conditional branches for tracking, periodic reporting, and artifact generation.
+
+```mermaid
+flowchart TD
+    START([Start: run_kv260_stream]) --> PARSE["Parse CLI args<br/>(app/cli)"]
+    PARSE -->|parse error / --help| EXIT_ERR([Return non-zero / 0])
+    PARSE -->|valid StreamConfig| INIT["Construct dependencies:<br/>1. DpuEngine (load .xmodel)<br/>2. FrameSource<br/>3. ResultSink<br/>4. TrackingStage (if enabled)<br/>5. ArtifactPipeline"]
+    INIT -->|startup exception| EXIT_ERR
+    INIT --> LOOP{"frame_source->next(frame)<br/>got frame?"}
+
+    LOOP -->|No / EOF| FLUSH["sink->flush()"]
+    FLUSH --> EXIT_OK([Return 0])
+
+    LOOP -->|Yes| RESET["Reset per-frame fields<br/>(frame_id++, timestamp_ms, unique_total=0)"]
+    RESET --> INFER["engine.infer()<br/>(letterbox -> DPU -> seg_decoder)"]
+    INFER --> TRK_CHK{"tracking enabled?"}
+    TRK_CHK -->|Yes| TRK_RUN["tracking->update(res)<br/>(ByteTracker + mask/area + unique_total)"]
+    TRK_CHK -->|No| PUB
+    TRK_RUN --> PUB["sink->publish(res)<br/>(NDJSON / ZMQ)"]
+
+    PUB --> REP_CHK{"report_interval_s > 0<br/>and elapsed >= interval?"}
+    REP_CHK -->|Yes| REP_OUT["Print [report] fps/dets/unique_total<br/>Reset window counters"]
+    REP_CHK -->|No| ART_CHK
+    REP_OUT --> ART_CHK{"Any artifact enabled<br/>(snapshots / save-video / stream-udp)?"}
+
+    ART_CHK -->|No| LOOP
+    ART_CHK -->|Yes| ANN_CHK{"need_annotated?"}
+    ANN_CHK -->|Yes| ANN_RUN["AnnotationRenderer<br/>(draw boxes, masks, HUD)"]
+    ANN_CHK -->|No| ART_WRITE["Write enabled artifacts<br/>(snapshots / video / rate-limited UDP)"]
+    ANN_RUN --> ART_WRITE
+    ART_WRITE --> LOOP
+```

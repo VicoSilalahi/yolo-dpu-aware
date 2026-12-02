@@ -220,3 +220,8 @@ deploy_kv260/run_kv260_dpu
 # 2-class release artifacts (published on GitHub Releases)
 checkpoints/compiled_kv260_*_concrete_2cls/
 checkpoints/quantize_result_concrete_2cls/
+
+# Local datasets and test images
+bg_dataset/
+bg_dataset.zip
+test_image/
