@@ -1,0 +1,5 @@
+defect_perception_node:
+  ros__parameters:
+    conf_thresh: 0.25
+    iou_thresh: 0.45
+    geometry_timeout_ms: 500

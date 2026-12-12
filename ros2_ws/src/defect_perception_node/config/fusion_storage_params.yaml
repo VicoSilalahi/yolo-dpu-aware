@@ -1,0 +1,9 @@
+defect_fusion_storage_node:
+  ros__parameters:
+    building_frame: "building_frame"
+    storage_dir: "/tmp/inspection_snapshots"
+    db_path: "/tmp/inspection_snapshots/defects.db"
+    dedup_radius_m: 0.30
+    conf_hysteresis: 0.10
+    tf_timeout_ms: 50
+    republish_period_s: 5.0

@@ -1,0 +1,12 @@
+uint32 local_id
+uint8 class_id
+uint8 CLASS_CRACK=0
+uint8 CLASS_SPALLING=1
+string class_name
+float32 confidence
+float32[4] bbox_xyxy
+float32[2] centroid_px
+float32 length_cm
+float32 orientation_deg
+float32 area_cm2
+sensor_msgs/Image mask

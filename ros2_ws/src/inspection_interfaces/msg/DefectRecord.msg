@@ -1,0 +1,12 @@
+std_msgs/Header header
+string defect_uuid
+bool is_update
+uint8 class_id
+string class_name
+float32 confidence
+float32 length_cm
+float32 orientation_deg
+float32 area_cm2
+geometry_msgs/Point position_3d
+string snapshot_path
+uint8[] jpeg_bytes

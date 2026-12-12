@@ -1,0 +1,9 @@
+std_msgs/Header header
+float32 distance_m
+float32 tilt_angle_rad
+float32 gsd_mm_per_px
+bool is_valid
+uint8 alert_level
+uint8 ALERT_SAFE=0
+uint8 ALERT_WARN=1
+uint8 ALERT_CRITICAL=2

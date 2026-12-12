@@ -1,0 +1,30 @@
+FROM arm64v8/ros:humble-ros-base-jammy
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Core ROS 2 Humble & C++17 build dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    cmake \
+    git \
+    pkg-config \
+    python3-colcon-common-extensions \
+    libopencv-dev \
+    libsqlite3-dev \
+    ros-humble-cv-bridge \
+    ros-humble-image-transport \
+    ros-humble-tf2-ros \
+    ros-humble-tf2-geometry-msgs \
+    && rm -rf /var/lib/apt/lists/*
+
+# Ubuntu 22.04-compatible Vitis AI 3.0+ arm64 runtime libraries (libxir, libvart, target-factory, unilog).
+# Place Vitis AI 3.0+ Jammy arm64 .deb packages in ros2_ws/docker/vitis_ai_debs/ if building offline,
+# or mount /usr/lib/libvart* and /usr/include/vart from a Vitis AI 3.0+ host rootfs.
+COPY vitis_ai_debs/ /tmp/vitis_ai_debs/
+RUN if ls /tmp/vitis_ai_debs/*.deb >/dev/null 2>&1; then \
+      apt-get update && apt-get install -y /tmp/vitis_ai_debs/*.deb && \
+      rm -rf /var/lib/apt/lists/*; \
+    fi && rm -rf /tmp/vitis_ai_debs
+
+WORKDIR /workspace/ros2_ws
+CMD ["bash", "-c", "source /opt/ros/humble/setup.bash && exec bash"]
