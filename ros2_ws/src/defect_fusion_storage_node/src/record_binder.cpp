@@ -36,6 +36,7 @@ bool RecordBinder::backproject_and_transform(
   }
 
   // Transform to target_frame at exact stamp; fall back to latest TF if extrapolation fails.
+  // This avoids dropping detections when TF2 publishers slightly lag behind camera frames.
   try {
     auto tf_stamped = tf_buffer.lookupTransform(
         target_frame, source_frame, stamp,
@@ -46,6 +47,7 @@ bool RecordBinder::backproject_and_transform(
     return true;
   } catch (const tf2::TransformException&) {
     // Transform to target_frame at exact stamp; fall back to latest TF if extrapolation fails.
+  // This avoids dropping detections when TF2 publishers slightly lag behind camera frames.
   try {
       auto tf_latest = tf_buffer.lookupTransform(
           target_frame, source_frame, tf2::TimePointZero);

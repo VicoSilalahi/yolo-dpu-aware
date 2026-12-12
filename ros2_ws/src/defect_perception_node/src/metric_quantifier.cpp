@@ -37,6 +37,7 @@ DefectPhysicalMetrics MetricQuantifier::quantify(const cv::Mat& mask,
   }
 
   // Major-axis length (cm) and orientation (deg) from minimum-area rotated bounding box.
+  // OpenCV minAreaRect() reports width/height arbitrarily; if width < height, add 90 deg so angle tracks the major axis.
   std::vector<cv::Point> pts;
   cv::findNonZero(mask, pts);
   if (pts.size() >= 3) {

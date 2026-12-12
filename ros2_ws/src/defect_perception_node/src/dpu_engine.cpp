@@ -26,6 +26,7 @@ namespace defect_perception {
 namespace {
 
 // Vitis AI int8 <-> float convention: real = int8 * 2^-fix_point.
+// Input quantization uses 2^+fix_point; output dequantization uses 2^-fix_point.
 int fix_point_of(const xir::Tensor* tensor) {
   return tensor->has_attr("fix_point") ? tensor->get_attr<int>("fix_point") : 0;
 }
@@ -117,6 +118,7 @@ struct DpuEngine::Impl {
   void infer(const cv::Mat& bgr, const InferenceConfig& config,
              std::vector<Detection>& detections) {
     // 1. Letterbox resize (grey=114 padding) + BGR->RGB + int8 quantization.
+    // Input is normalized to [0, 1] then scaled by 2^fix_point and clamped to [-128, 127].
     const auto lb = compute_letterbox(bgr.cols, bgr.rows, in_w_, in_h_);
     letterbox_bgr_.setTo(cv::Scalar(114, 114, 114));
     cv::Mat resized;

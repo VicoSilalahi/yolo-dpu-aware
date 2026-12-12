@@ -54,6 +54,7 @@ void decode_segmentation(const std::vector<StrideTensors>& strides,
         if (best_score < g.conf_thresh) continue;
 
         // Decode 4-sided Distribution Focal Loss (DFL) box distances via softmax.
+        // Each side (left, top, right, bottom) has 16 bins; expected value gives distance in stride units.
         const std::int8_t* box_ptr = s.box + cell * (4 * kDflBins);
         float ltrb[4]{0.f, 0.f, 0.f, 0.f};
         for (int side = 0; side < 4; ++side) {
@@ -135,6 +136,7 @@ void decode_segmentation(const std::vector<StrideTensors>& strides,
   const int roi_h = std::clamp(static_cast<int>(std::ceil(g.new_h * scale_y)), 1, proto.h - roi_y);
 
   // 4. Reconstruct each surviving detection's binary mask (proto * coeffs > 0) inside its box.
+  // Linear combination of 32 prototype masks gives logits; > 0 corresponds to sigmoid > 0.5.
   for (int idx : keep) {
     const auto& cand = candidates[idx];
     cv::Mat coeff_mat(kNumMaskCoeffs, 1, CV_32F,
