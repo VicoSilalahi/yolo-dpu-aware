@@ -9,13 +9,13 @@ Dokumen ini menguraikan dekomposisi desain *top-down* untuk **Subsistem 3 (`defe
 ### 1. Diagram Blok Level 2
 ```mermaid
 flowchart LR
-    CAM["/camera/color/image_raw<br/>(sensor_msgs/Image, bgr8)"] --> PRE["3.1 Image Pre-Processor<br/>(Letterbox + BGR2RGB + int8)"]
-    PRE --> INF["3.2 DPU Inference & Decoder<br/>(VART/XIR + DFL + NMS + Proto)"]
-    GEOM["/facade/geometry<br/>(FacadeGeometry)"] --> QUANT["3.3 Geometric Defect Quantifier<br/>(Area, Length, Orientation)"]
-    INF --> QUANT
-    INF --> ANN["Annotation Renderer<br/>(Mask & BBox Overlay)"]
-    QUANT --> PUB["/inspection/defects<br/>(DefectArray)"]
-    ANN --> PUB
+    CAM["/camera/color/image_raw<br/>(sensor_msgs/Image)"] -->|"cv::Mat bgr8"| PRE["3.1 Image Pre-Processor<br/>(Letterbox + BGR2RGB + int8)"]
+    PRE -->|"int8 NHWC + LetterboxGeometry"| INF["3.2 DPU Inference & Decoder<br/>(VART/XIR + DFL + NMS + Proto)"]
+    GEOM["/facade/geometry<br/>(FacadeGeometry)"] -->|"gsd_mm_per_px, tilt_angle_rad"| QUANT["3.3 Geometric Defect Quantifier<br/>(Area, Length, Orientation)"]
+    INF -->|"detections (mask CV_8U, bbox)"| QUANT
+    INF -->|"detections (class_id, conf, mask, bbox)"| ANN["Annotation Renderer<br/>(Mask & BBox Overlay)"]
+    QUANT -->|"area_cm2, length_cm, orientation_deg, centroid_px"| PUB["/inspection/defects<br/>(DefectArray)"]
+    ANN -->|"annotated_image (bgr8)"| PUB
 ```
 
 ### 2. Tabel Dekomposisi Fungsi (IPO)
@@ -62,14 +62,14 @@ flowchart TD
 ### 1. Diagram Blok Level 2
 ```mermaid
 flowchart LR
-    DEF["/inspection/defects<br/>(DefectArray)"] --> BINDER["4.1 Spatiotemporal Record Binder<br/>(Pinhole + TF2 Transform)"]
-    CAMINFO["/camera/color/camera_info<br/>(CameraInfo: fx, fy, cx, cy)"] --> BINDER
-    GEOM["/facade/geometry<br/>(distance_m)"] --> BINDER
-    TF["TF2 Buffer<br/>(camera -> building_frame)"] --> BINDER
-    BINDER --> DEDUP["4.2 3D Spatial Deduplicator<br/>(Radius <= 0.30 m + Hysteresis)"]
-    DEDUP --> STORE["4.3 Persistent Store-and-Forward<br/>(SQLite3 WAL + JPEG Snapshot)"]
-    STORE --> PUB["/inspection/records<br/>(DefectRecord)"]
-    ACK["/inspection/ack<br/>(std_msgs/String UUID)"] --> STORE
+    DEF["/inspection/defects<br/>(DefectArray)"] -->|"centroid_px, metrics, annotated_image"| BINDER["4.1 Spatiotemporal Record Binder<br/>(Pinhole + TF2 Transform)"]
+    CAMINFO["/camera/color/camera_info<br/>(CameraInfo)"] -->|"fx, fy, cx, cy"| BINDER
+    GEOM["/facade/geometry<br/>(FacadeGeometry)"] -->|"distance_m"| BINDER
+    TF["TF2 Buffer"] -->|"Transform (camera -> building_frame)"| BINDER
+    BINDER -->|"position_3d, class_id, confidence"| DEDUP["4.2 3D Spatial Deduplicator<br/>(Radius <= 0.30 m + Hysteresis)"]
+    DEDUP -->|"defect_uuid, is_update, suppress"| STORE["4.3 Persistent Store-and-Forward<br/>(SQLite3 WAL + JPEG Snapshot)"]
+    STORE -->|"DefectRecord (UUID, 3D pos, jpeg_bytes)"| PUB["/inspection/records<br/>(DefectRecord)"]
+    ACK["/inspection/ack<br/>(std_msgs/String)"] -->|"defect_uuid (mark SENT)"| STORE
 ```
 
 ### 2. Tabel Dekomposisi Fungsi (IPO)
