@@ -13,6 +13,7 @@ DefectPhysicalMetrics MetricQuantifier::quantify(const cv::Mat& mask,
                                                  float gsd_mm_per_px,
                                                  float tilt_angle_rad) {
   DefectPhysicalMetrics m;
+  // Guard against cos(tilt) -> 0 at extreme oblique angles.
   const float cos_tilt = std::max(std::cos(tilt_angle_rad), 0.1f);
 
   if (mask.empty() || cv::countNonZero(mask) == 0) {
@@ -21,6 +22,7 @@ DefectPhysicalMetrics MetricQuantifier::quantify(const cv::Mat& mask,
     return m;
   }
 
+  // Physical area (cm^2): 1 cm^2 = 100 mm^2, foreshortening compensated by 1/cos(tilt).
   const int pixel_count = cv::countNonZero(mask);
   m.area_cm2 = static_cast<float>(pixel_count) *
                (gsd_mm_per_px * gsd_mm_per_px) / (100.0f * cos_tilt);
@@ -34,6 +36,7 @@ DefectPhysicalMetrics MetricQuantifier::quantify(const cv::Mat& mask,
     m.centroid_y_px = fallback_bbox.y + 0.5f * fallback_bbox.height;
   }
 
+  // Major-axis length (cm) and orientation (deg) from minimum-area rotated bounding box.
   std::vector<cv::Point> pts;
   cv::findNonZero(mask, pts);
   if (pts.size() >= 3) {

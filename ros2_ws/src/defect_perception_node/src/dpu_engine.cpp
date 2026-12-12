@@ -25,6 +25,7 @@ namespace defect_perception {
 #ifdef ENABLE_DPU
 namespace {
 
+// Vitis AI int8 <-> float convention: real = int8 * 2^-fix_point.
 int fix_point_of(const xir::Tensor* tensor) {
   return tensor->has_attr("fix_point") ? tensor->get_attr<int>("fix_point") : 0;
 }
@@ -45,6 +46,7 @@ struct StrideOutputs {
 
 struct DpuEngine::Impl {
   explicit Impl(const std::string& xmodel_path) {
+    // Locate the DPU-accelerated child subgraph inside the XIR graph.
     graph_ = xir::Graph::deserialize(xmodel_path);
     auto root = graph_->get_root_subgraph();
     const xir::Subgraph* dpu_subgraph = nullptr;
@@ -72,9 +74,11 @@ struct DpuEngine::Impl {
     in_w_ = in_shape[2];
     in_scale_ = std::ldexp(1.0f, fix_point_of(in_tensor_));
 
+    // Pre-allocate I/O buffers once to avoid per-frame heap allocations.
     in_buf_.resize(static_cast<std::size_t>(in_h_) * in_w_ * 3);
     letterbox_bgr_.create(in_h_, in_w_, CV_8UC3);
 
+    // Group the 10 output tensors into 1 proto tensor + 3 (box, cls, mask) strides.
     out_bufs_.resize(out_tensors.size());
     out_scales_.resize(out_tensors.size());
     std::map<int, StrideOutputs> stride_map;
@@ -112,6 +116,7 @@ struct DpuEngine::Impl {
 
   void infer(const cv::Mat& bgr, const InferenceConfig& config,
              std::vector<Detection>& detections) {
+    // 1. Letterbox resize (grey=114 padding) + BGR->RGB + int8 quantization.
     const auto lb = compute_letterbox(bgr.cols, bgr.rows, in_w_, in_h_);
     letterbox_bgr_.setTo(cv::Scalar(114, 114, 114));
     cv::Mat resized;
@@ -138,6 +143,7 @@ struct DpuEngine::Impl {
       out_ptrs.push_back(out_tbs.back().get());
     }
 
+    // 2. Run synchronous DPU inference via VART async API.
     auto job = runner_->execute_async({in_tb.get()}, out_ptrs);
     runner_->wait(job.first, -1);
 
@@ -175,6 +181,7 @@ struct DpuEngine::Impl {
     geom.conf_thresh = config.conf_thresh;
     geom.iou_thresh = config.iou_thresh;
 
+    // 3. Decode DFL boxes, NMS, and proto masks into original frame coordinates.
     decode_segmentation(stride_tensors, proto, geom, detections);
   }
 

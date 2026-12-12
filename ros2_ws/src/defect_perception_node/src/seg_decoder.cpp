@@ -32,6 +32,7 @@ void decode_segmentation(const std::vector<StrideTensors>& strides,
   };
   std::vector<Candidate> candidates;
 
+  // 1. Scan all 3 feature-map strides for cells above confidence threshold.
   for (const auto& s : strides) {
     const float stride_x = static_cast<float>(g.in_w) / s.w;
     const float stride_y = static_cast<float>(g.in_h) / s.h;
@@ -52,6 +53,7 @@ void decode_segmentation(const std::vector<StrideTensors>& strides,
         }
         if (best_score < g.conf_thresh) continue;
 
+        // Decode 4-sided Distribution Focal Loss (DFL) box distances via softmax.
         const std::int8_t* box_ptr = s.box + cell * (4 * kDflBins);
         float ltrb[4]{0.f, 0.f, 0.f, 0.f};
         for (int side = 0; side < 4; ++side) {
@@ -79,6 +81,7 @@ void decode_segmentation(const std::vector<StrideTensors>& strides,
         const float x2_net = cx + ltrb[2] * stride_x;
         const float y2_net = cy + ltrb[3] * stride_y;
 
+        // Map network-space box back to original frame pixels (undo letterbox).
         const float x1 = std::clamp((x1_net - g.pad_x) / g.r, 0.0f, static_cast<float>(g.frame_w));
         const float y1 = std::clamp((y1_net - g.pad_y) / g.r, 0.0f, static_cast<float>(g.frame_h));
         const float x2 = std::clamp((x2_net - g.pad_x) / g.r, 0.0f, static_cast<float>(g.frame_w));
@@ -111,10 +114,12 @@ void decode_segmentation(const std::vector<StrideTensors>& strides,
     nms_scores.push_back(c.conf);
   }
 
+  // 2. Suppress overlapping detections with Non-Maximum Suppression (NMS).
   std::vector<int> keep;
   cv::dnn::NMSBoxes(nms_boxes, nms_scores, g.conf_thresh, g.iou_thresh, keep);
   if (keep.empty()) return;
 
+  // 3. Dequantize shared mask prototypes and crop out letterbox padding.
   cv::Mat proto_mat(proto.h * proto.w, kNumMaskCoeffs, CV_32F);
   float* p_dst = proto_mat.ptr<float>();
   const int total_proto = proto.h * proto.w * kNumMaskCoeffs;
@@ -129,6 +134,7 @@ void decode_segmentation(const std::vector<StrideTensors>& strides,
   const int roi_w = std::clamp(static_cast<int>(std::ceil(g.new_w * scale_x)), 1, proto.w - roi_x);
   const int roi_h = std::clamp(static_cast<int>(std::ceil(g.new_h * scale_y)), 1, proto.h - roi_y);
 
+  // 4. Reconstruct each surviving detection's binary mask (proto * coeffs > 0) inside its box.
   for (int idx : keep) {
     const auto& cand = candidates[idx];
     cv::Mat coeff_mat(kNumMaskCoeffs, 1, CV_32F,

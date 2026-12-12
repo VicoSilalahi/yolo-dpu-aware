@@ -18,6 +18,7 @@ DeduplicationResult SpatialDeduplicator::evaluate(
     uint8_t class_id, float confidence, const geometry_msgs::msg::Point& pos) {
   const double r2 = radius_m_ * radius_m_;
 
+  // Match same-class defects within Euclidean radius; suppress unless confidence improved by hysteresis.
   for (auto& e : entries_) {
     if (e.class_id != class_id) continue;
     const double dx = pos.x - e.position_3d.x;
@@ -44,6 +45,7 @@ DeduplicationResult SpatialDeduplicator::evaluate(
 }
 
 std::string SpatialDeduplicator::generate_uuid_v4() {
+  // RFC 4122 version 4 UUID from 128-bit random values (sets version=4 and variant=10xx bits).
   std::random_device rd;
   std::mt19937_64 gen(rd());
   std::uniform_int_distribution<uint64_t> dis;

@@ -23,6 +23,7 @@ SqliteStore::SqliteStore(const std::string& db_path, const std::string& storage_
   }
   db_ = handle;
 
+  // Enable WAL mode for safe concurrent reads and fast durable writes.
   const char* init_sql = R"SQL(
     PRAGMA journal_mode=WAL;
     PRAGMA synchronous=NORMAL;

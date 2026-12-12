@@ -22,6 +22,7 @@ bool RecordBinder::backproject_and_transform(
     return false;
   }
 
+  // Pinhole back-projection from pixel (u, v) at depth Z=distance_m into camera 3D frame.
   geometry_msgs::msg::PointStamped cam_pt;
   cam_pt.header.frame_id = source_frame;
   cam_pt.header.stamp = stamp;
@@ -34,6 +35,7 @@ bool RecordBinder::backproject_and_transform(
     return true;
   }
 
+  // Transform to target_frame at exact stamp; fall back to latest TF if extrapolation fails.
   try {
     auto tf_stamped = tf_buffer.lookupTransform(
         target_frame, source_frame, stamp,
@@ -43,7 +45,8 @@ bool RecordBinder::backproject_and_transform(
     out_point = world_pt.point;
     return true;
   } catch (const tf2::TransformException&) {
-    try {
+    // Transform to target_frame at exact stamp; fall back to latest TF if extrapolation fails.
+  try {
       auto tf_latest = tf_buffer.lookupTransform(
           target_frame, source_frame, tf2::TimePointZero);
       geometry_msgs::msg::PointStamped world_pt;
