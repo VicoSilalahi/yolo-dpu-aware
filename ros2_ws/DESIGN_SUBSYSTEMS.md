@@ -13,7 +13,7 @@ flowchart LR
     PRE --> INF["3.2 DPU Inference & Decoder<br/>(VART/XIR + DFL + NMS + Proto)"]
     GEOM["/facade/geometry<br/>(FacadeGeometry)"] --> QUANT["3.3 Geometric Defect Quantifier<br/>(Area, Length, Orientation)"]
     INF --> QUANT
-    INF --> ANN["AnnotationRenderer<br/>(Overlay Mask & BBox)"]
+    INF --> ANN["Annotation Renderer<br/>(Mask & BBox Overlay)"]
     QUANT --> PUB["/inspection/defects<br/>(DefectArray)"]
     ANN --> PUB
 ```
@@ -29,15 +29,18 @@ flowchart LR
 ### 3. Flowchart Eksekusi (`on_image`)
 ```mermaid
 flowchart TD
-    START([Terima /camera/color/image_raw]) --> CHK_GEOM{"/facade/geometry valid<br/>& age <= 500 ms?"}
-    CHK_GEOM -- Tidak --> DROP([Drop frame + log throttle])
-    CHK_GEOM -- Ya --> PRE["Letterbox + BGR2RGB + int8"]
-    PRE --> DPU["VART execute_async + DFL/NMS/Mask"]
+    START(["Start: on_image"]) --> IN_IMG[/"Input: /camera/color/image_raw"/]
+    IN_IMG --> CHK_GEOM{"Is /facade/geometry valid<br/>and age <= 500 ms?"}
+    CHK_GEOM -- No --> DROP["Log throttled warning"]
+    DROP --> END_DROP(["End: Drop frame"])
+    CHK_GEOM -- Yes --> PRE["Letterbox resize + BGR2RGB + int8 quantize"]
+    PRE --> DPU["Run VART execute_async + DFL/NMS/Mask decode"]
     DPU --> CHK_DET{"Detections > 0?"}
-    CHK_DET -- Tidak --> END_NO([Selesai tanpa publish])
-    CHK_DET -- Ya --> QUANT["Hitung area_cm2, length_cm, orientation_deg"]
-    QUANT --> DRAW["Render overlay pada salinan frame"]
-    DRAW --> PUB([Publish DefectArray ke /inspection/defects])
+    CHK_DET -- No --> END_NO(["End: No detections"])
+    CHK_DET -- Yes --> QUANT["Compute area_cm2, length_cm, orientation_deg"]
+    QUANT --> DRAW["Render mask & bbox overlay on image copy"]
+    DRAW --> OUT_MSG[/"Output: Publish DefectArray to /inspection/defects"/]
+    OUT_MSG --> END_OK(["End"])
 ```
 
 ### 4. Interface Control & Data Convention
@@ -79,18 +82,21 @@ flowchart LR
 ### 3. Flowchart Eksekusi (`on_defects`)
 ```mermaid
 flowchart TD
-    START([Terima /inspection/defects]) --> CHK_IN{"CameraInfo & distance_m<br/>tersedia?"}
-    CHK_IN -- Tidak --> WAIT([Skip + log throttle])
-    CHK_IN -- Ya --> LOOP[Untuk setiap deteksi]
-    LOOP --> BIND["4.1 Back-project + TF2 lookup"]
-    BIND --> CHK_TF{"TF2 sukses?"}
-    CHK_TF -- Tidak --> NEXT[Lanjut deteksi berikutnya]
-    CHK_TF -- Ya --> DEDUP["4.2 Evaluasi radius 0.30 m & hysteresis"]
+    START(["Start: on_defects"]) --> IN_DEF[/"Input: /inspection/defects"/]
+    IN_DEF --> CHK_IN{"CameraInfo & distance_m<br/>available?"}
+    CHK_IN -- No --> WAIT["Log throttled warning"]
+    WAIT --> END_WAIT(["End: Skip frame"])
+    CHK_IN -- Yes --> LOOP{"More detections<br/>in array?"}
+    LOOP -- No --> END_OK(["End"])
+    LOOP -- Yes --> BIND["Back-project (u, v, Z) + TF2 transform"]
+    BIND --> CHK_TF{"TF2 lookup<br/>succeeded?"}
+    CHK_TF -- No --> LOOP
+    CHK_TF -- Yes --> DEDUP["Evaluate 3D radius <= 0.30 m & hysteresis"]
     DEDUP --> CHK_SUP{"suppress == true?"}
-    CHK_SUP -- Ya --> NEXT
-    CHK_SUP -- Tidak --> SAVE["4.3 Tulis JPEG + Upsert SQLite3 (PENDING)"]
-    SAVE --> PUB([Publish DefectRecord ke /inspection/records])
-    PUB --> NEXT
+    CHK_SUP -- Yes --> LOOP
+    CHK_SUP -- No --> SAVE["Write JPEG snapshot + Upsert SQLite3 (PENDING)"]
+    SAVE --> OUT_REC[/"Output: Publish DefectRecord to /inspection/records"/]
+    OUT_REC --> LOOP
 ```
 
 ### 4. Interface Control & Data Convention
