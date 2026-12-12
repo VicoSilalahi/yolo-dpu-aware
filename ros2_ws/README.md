@@ -11,37 +11,76 @@ This workspace implements Subsystem 3 (`defect_perception_node`), Subsystem 4 (`
 
 ---
 
-## 2. KV260 Ubuntu 22.04 + Vitis AI 3.5 Deployment
+## 2. Fresh Kria KV260 Ubuntu 22.04 LTS Setup (Host OS)
 
-### Step 1: Build the `kv260-ros2:humble` Docker Image (on KV260)
-Place your Vitis AI 3.5 `arm64` Jammy runtime `.deb` packages (`libunilog`, `libxir`, `libtarget-factory`, `libvart`) in `ros2_ws/docker/vitis_ai_debs/`, then build:
+On a freshly flashed **Ubuntu 22.04 LTS for Kria KV260** SD card, keep the host minimal (no ROS 2 or Vitis AI needed on the host itself):
+
 ```bash
-cd ros2_ws/docker
-docker build -f Dockerfile.kv260-ros2 -t kv260-ros2:humble .
+# 1. Update apt and install Kria hardware config + Docker
+sudo apt update && sudo apt upgrade -y
+sudo snap install xlnx-config --classic --channel=2.x
+sudo xlnx-config.sysinit
+sudo apt install -y docker.io git
+
+# 2. Allow your user to run Docker without sudo (log out and back in after)
+sudo usermod -aG docker $USER
 ```
 
-### Step 2: Load the DPU Overlay & Start the Container
+Verify available DPU overlays:
 ```bash
-./ros2_ws/docker/bringup_ros2.sh b3136   # loads kv260-smartcam (B3136)
-# or:
-./ros2_ws/docker/bringup_ros2.sh b4096   # loads kv260-benchmark-b4096 (B4096)
+sudo xmutil listapps
 ```
-
-### Step 3: Build In-Situ & Launch
-Inside the container (`/workspace/ros2_ws`):
-```bash
-source /opt/ros/humble/setup.bash
-colcon build --cmake-args -DENABLE_DPU=ON
-source install/setup.bash
-
-ros2 launch defect_perception_node inspection_pipeline.launch.py dpu_arch:=b3136
-# or for B4096 / custom model:
-ros2 launch defect_perception_node inspection_pipeline.launch.py dpu_arch:=b4096
-```
+You should see `kv260-smartcam` (`B3136`) and/or `kv260-benchmark-b4096` (`B4096`).
 
 ---
 
-## 3. `x86_64` Laptop Development & Unit Tests (`ENABLE_DPU=OFF`)
+## 3. Build the `kv260-ros2:humble` Docker Image (on KV260)
+
+Ubuntu 22.04 Kria apt feeds default to Vitis AI 2.5, so we install the **Vitis AI 3.5 `arm64` Jammy runtime `.deb`s** directly inside the ROS 2 Humble container:
+
+1. Clone this repo on the KV260 and switch to `feat/ros2-subsystems`:
+   ```bash
+   git clone <your-repo-url> && cd yolo-dpu-aware
+   git checkout feat/ros2-subsystems
+   ```
+2. Place your Vitis AI 3.5 `arm64` Jammy runtime `.deb` packages (`libunilog`, `libxir`, `libtarget-factory`, `libvart`) into `ros2_ws/docker/vitis_ai_debs/`.
+3. Build the `kv260-ros2:humble` image:
+   ```bash
+   cd ros2_ws/docker
+   docker build -f Dockerfile.kv260-ros2 -t kv260-ros2:humble .
+   ```
+
+---
+
+## 4. Load the DPU Overlay, Build In-Situ & Launch
+
+1. From the repo root, load the target DPU overlay (`b3136` or `b4096`) and start the container:
+   ```bash
+   ./ros2_ws/docker/bringup_ros2.sh b3136   # loads kv260-smartcam (B3136)
+   # or:
+   ./ros2_ws/docker/bringup_ros2.sh b4096   # loads kv260-benchmark-b4096 (B4096)
+   ```
+2. Inside the container (`/workspace/ros2_ws`), verify the DPU is visible:
+   ```bash
+   xdputil query
+   ```
+3. Build all three ROS 2 packages with VART/XIR enabled:
+   ```bash
+   source /opt/ros/humble/setup.bash
+   colcon build --cmake-args -DENABLE_DPU=ON
+   source install/setup.bash
+   ```
+4. Launch the inspection pipeline:
+   ```bash
+   ros2 launch defect_perception_node inspection_pipeline.launch.py dpu_arch:=b3136
+   # or for B4096:
+   ros2 launch defect_perception_node inspection_pipeline.launch.py dpu_arch:=b4096
+   ```
+
+---
+
+## 5. `x86_64` Laptop Development & Unit Tests (`ENABLE_DPU=OFF`)
+
 ```bash
 cd ros2_ws
 source /opt/ros/humble/setup.bash
