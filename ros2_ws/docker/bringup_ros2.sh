@@ -39,6 +39,7 @@ docker run --rm -it --privileged \
   --ipc=host \
   -v /dev:/dev \
   -v /lib/firmware/xilinx:/lib/firmware/xilinx \
+  -v /usr/lib/libxrt_core.so.2:/usr/lib/libxrt_core.so.2:ro \
   -v "$REPO_ROOT":/workspace \
   -w /workspace/ros2_ws \
   -e XLNX_VART_FIRMWARE="$XCLBIN" \
