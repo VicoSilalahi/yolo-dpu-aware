@@ -58,7 +58,7 @@ flowchart TD
 
 **Design Trade-offs:**
 - **`max_fps=10.0` + `cv::setNumThreads(1)`:** Prevents OpenCV thread-pool contention with OpenVINS (30 Hz stereo + 200 Hz IMU) on the 4-core ARM Cortex-A53.
-- **`Release` (`-O3`) + 256-entry LUT + `publish_masks: false`:** Cuts total frame time from `186.7 ms` (`5.6 FPS`) to `73–83 ms` (`13.3 FPS`).
+- **`Release` (`-O3`) + 256-entry LUT + `publish_masks: false` + `publish_annotated_image: false`:** Cuts total frame time from `186.7 ms` (`5.6 FPS`) down to **`62.5 ms`** (`infer = 44.1 ms`, `post = 18.3 ms`, **16.0 FPS** max). Visual rendering is offloaded to `ground_station/visualizer.py`.
 
 ---
 
