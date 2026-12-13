@@ -38,9 +38,9 @@ float scale_of(const xir::Tensor* tensor) {
 struct StrideOutputs {
   int h = 0;
   int w = 0;
-  std::size_t box_idx = 0;
-  std::size_t cls_idx = 0;
-  std::size_t mask_idx = 0;
+  int box_idx = -1;
+  int cls_idx = -1;
+  int mask_idx = -1;
 };
 
 }  // namespace
@@ -102,15 +102,23 @@ struct DpuEngine::Impl {
         so.h = h;
         so.w = w;
         if (c == 64) {
-          so.box_idx = i;
+          so.box_idx = static_cast<int>(i);
         } else if (c == 2) {
-          so.cls_idx = i;
+          so.cls_idx = static_cast<int>(i);
         } else if (c == 32) {
-          so.mask_idx = i;
+          so.mask_idx = static_cast<int>(i);
         }
       }
     }
+    if (proto_idx_ == static_cast<std::size_t>(-1)) {
+      throw std::runtime_error("Missing proto output tensor in " + xmodel_path);
+    }
     for (const auto& [_, so] : stride_map) {
+      if (so.box_idx < 0 || so.cls_idx < 0 || so.mask_idx < 0) {
+        throw std::runtime_error(
+            "Model output channels mismatch (expected 2-class concrete xmodel: c=64,2,32) in " +
+            xmodel_path);
+      }
       strides_.push_back(so);
     }
   }
@@ -206,7 +214,7 @@ struct DpuEngine::Impl {
   std::vector<std::vector<std::int8_t>> out_bufs_;
   std::vector<float> out_scales_;
   std::vector<StrideOutputs> strides_;
-  std::size_t proto_idx_ = 0;
+  std::size_t proto_idx_ = static_cast<std::size_t>(-1);
   int proto_h_ = 160;
   int proto_w_ = 160;
 };

@@ -12,9 +12,9 @@ def _resolve_model_path(context, *args, **kwargs):
     dpu_arch = LaunchConfiguration("dpu_arch").perform(context).lower()
     if not model_path:
         if dpu_arch == "b4096":
-            model_path = "/workspace/checkpoints/compiled_kv260_b4096/yolov8n_seg_kv260_b4096.xmodel"
+            model_path = "/workspace/checkpoints/yolov8n_seg_concrete_2cls_kv260_b4096.xmodel"
         else:
-            model_path = "/workspace/checkpoints/compiled_kv260_b3136/yolov8n_seg_kv260_b3136.xmodel"
+            model_path = "/workspace/checkpoints/yolov8n_seg_concrete_2cls_kv260_b3136.xmodel"
 
     pkg_share = get_package_share_directory("defect_perception_node")
     perception_yaml = os.path.join(pkg_share, "config", "perception_params.yaml")
