@@ -9,6 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     pkg-config \
     python3-colcon-common-extensions \
+    libgoogle-glog-dev \
     libopencv-dev \
     libsqlite3-dev \
     ros-humble-cv-bridge \

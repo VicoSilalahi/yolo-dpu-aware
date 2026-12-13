@@ -136,18 +136,26 @@ struct DpuEngine::Impl {
       in_buf_[i] = static_cast<std::int8_t>(std::clamp(q, -128, 127));
     }
 
-    auto in_tb = vart::alloc_cpu_flat_tensor_buffer(in_tensor_, in_buf_.data());
+    auto in_tb = vart::alloc_cpu_flat_tensor_buffer(in_tensor_);
+    std::memcpy(reinterpret_cast<void*>(in_tb->data().first),
+                in_buf_.data(), in_buf_.size());
     std::vector<std::unique_ptr<vart::TensorBuffer>> out_tbs;
     std::vector<vart::TensorBuffer*> out_ptrs;
     auto out_tensors = runner_->get_output_tensors();
     for (std::size_t i = 0; i < out_tensors.size(); ++i) {
-      out_tbs.push_back(vart::alloc_cpu_flat_tensor_buffer(out_tensors[i], out_bufs_[i].data()));
+      out_tbs.push_back(vart::alloc_cpu_flat_tensor_buffer(out_tensors[i]));
       out_ptrs.push_back(out_tbs.back().get());
     }
 
     // 2. Run synchronous DPU inference via VART async API.
     auto job = runner_->execute_async({in_tb.get()}, out_ptrs);
     runner_->wait(job.first, -1);
+
+    for (std::size_t i = 0; i < out_tensors.size(); ++i) {
+      std::memcpy(out_bufs_[i].data(),
+                  reinterpret_cast<const void*>(out_tbs[i]->data().first),
+                  out_bufs_[i].size());
+    }
 
     std::vector<StrideTensors> stride_tensors;
     stride_tensors.reserve(strides_.size());
