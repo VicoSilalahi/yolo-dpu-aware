@@ -26,6 +26,8 @@ class DefectPerceptionNode : public rclcpp::Node {
     conf_thresh_ = static_cast<float>(this->declare_parameter<double>("conf_thresh", 0.25));
     iou_thresh_ = static_cast<float>(this->declare_parameter<double>("iou_thresh", 0.45));
     geometry_timeout_ms_ = this->declare_parameter<int>("geometry_timeout_ms", 500);
+    publish_annotated_image_ =
+        this->declare_parameter<bool>("publish_annotated_image", true);
 
     engine_ = std::make_unique<DpuEngine>(model_path_);
     if (engine_->is_stub()) {
@@ -78,8 +80,10 @@ class DefectPerceptionNode : public rclcpp::Node {
     cfg.conf_thresh = conf_thresh_;
     cfg.iou_thresh = iou_thresh_;
 
+    const auto t0 = std::chrono::steady_clock::now();
     std::vector<Detection> detections;
     engine_->infer(cv_ptr->image, cfg, detections);
+    const auto t1 = std::chrono::steady_clock::now();
     if (detections.empty()) {
       return;
     }
@@ -89,10 +93,12 @@ class DefectPerceptionNode : public rclcpp::Node {
     out_msg.gsd_mm_per_px = latest_geom_->gsd_mm_per_px;
     out_msg.tilt_angle_rad = latest_geom_->tilt_angle_rad;
 
-    cv::Mat annotated = cv_ptr->image.clone();
-    AnnotationRenderer::draw(annotated, detections);
-    out_msg.annotated_image =
-        *cv_bridge::CvImage(msg->header, "bgr8", annotated).toImageMsg();
+    if (publish_annotated_image_) {
+      cv::Mat annotated = cv_ptr->image.clone();
+      AnnotationRenderer::draw(annotated, detections);
+      out_msg.annotated_image =
+          *cv_bridge::CvImage(msg->header, "bgr8", annotated).toImageMsg();
+    }
 
     uint32_t local_id = 0;
     for (const auto& det : detections) {
@@ -117,12 +123,21 @@ class DefectPerceptionNode : public rclcpp::Node {
     }
 
     defects_pub_->publish(std::move(out_msg));
+    const auto t2 = std::chrono::steady_clock::now();
+    if (++frame_count_ % 15 == 0) {
+      const double infer_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+      const double post_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+      RCLCPP_INFO(this->get_logger(), "Frame %zu: infer=%.1fms post=%.1fms (total=%.1fms)",
+                  frame_count_, infer_ms, post_ms, infer_ms + post_ms);
+    }
   }
 
   std::string model_path_;
   float conf_thresh_ = 0.25f;
   float iou_thresh_ = 0.45f;
   int geometry_timeout_ms_ = 500;
+  bool publish_annotated_image_ = true;
+  std::size_t frame_count_ = 0;
 
   std::unique_ptr<DpuEngine> engine_;
   std::optional<inspection_interfaces::msg::FacadeGeometry> latest_geom_;

@@ -120,44 +120,49 @@ void decode_segmentation(const std::vector<StrideTensors>& strides,
   cv::dnn::NMSBoxes(nms_boxes, nms_scores, g.conf_thresh, g.iou_thresh, keep);
   if (keep.empty()) return;
 
-  // 3. Dequantize shared mask prototypes and crop out letterbox padding.
-  cv::Mat proto_mat(proto.h * proto.w, kNumMaskCoeffs, CV_32F);
-  float* p_dst = proto_mat.ptr<float>();
-  const int total_proto = proto.h * proto.w * kNumMaskCoeffs;
-  for (int i = 0; i < total_proto; ++i) {
-    p_dst[i] = static_cast<float>(proto.data[i]) * proto.scale;
-  }
-
+  // 3. Reconstruct each surviving detection's binary mask only inside its bbox
+  //    in proto space (avoids full 160x160x32 dequantization & full-frame matmul).
   const float scale_x = static_cast<float>(proto.w) / g.in_w;
   const float scale_y = static_cast<float>(proto.h) / g.in_h;
-  const int roi_x = std::clamp(static_cast<int>(std::floor(g.pad_x * scale_x)), 0, proto.w - 1);
-  const int roi_y = std::clamp(static_cast<int>(std::floor(g.pad_y * scale_y)), 0, proto.h - 1);
-  const int roi_w = std::clamp(static_cast<int>(std::ceil(g.new_w * scale_x)), 1, proto.w - roi_x);
-  const int roi_h = std::clamp(static_cast<int>(std::ceil(g.new_h * scale_y)), 1, proto.h - roi_y);
 
-  // 4. Reconstruct each surviving detection's binary mask (proto * coeffs > 0) inside its box.
-  // Linear combination of 32 prototype masks gives logits; > 0 corresponds to sigmoid > 0.5.
   for (int idx : keep) {
     const auto& cand = candidates[idx];
-    cv::Mat coeff_mat(kNumMaskCoeffs, 1, CV_32F,
-                      const_cast<float*>(cand.coeffs.data()));
-    cv::Mat raw_mask = proto_mat * coeff_mat;
-    raw_mask = raw_mask.reshape(1, proto.h);
+    const float bx1_f = std::clamp(cand.box.x, 0.0f, static_cast<float>(g.frame_w));
+    const float by1_f = std::clamp(cand.box.y, 0.0f, static_cast<float>(g.frame_h));
+    const float bx2_f = std::clamp(cand.box.x + cand.box.width, 0.0f, static_cast<float>(g.frame_w));
+    const float by2_f = std::clamp(cand.box.y + cand.box.height, 0.0f, static_cast<float>(g.frame_h));
 
-    cv::Mat cropped = raw_mask(cv::Rect(roi_x, roi_y, roi_w, roi_h));
-    cv::Mat resized;
-    cv::resize(cropped, resized, cv::Size(g.frame_w, g.frame_h), 0, 0, cv::INTER_LINEAR);
+    const int px1 = std::clamp(static_cast<int>(std::floor((bx1_f * g.r + g.pad_x) * scale_x)), 0, proto.w - 1);
+    const int py1 = std::clamp(static_cast<int>(std::floor((by1_f * g.r + g.pad_y) * scale_y)), 0, proto.h - 1);
+    const int px2 = std::clamp(static_cast<int>(std::ceil((bx2_f * g.r + g.pad_x) * scale_x)), px1 + 1, proto.w);
+    const int py2 = std::clamp(static_cast<int>(std::ceil((by2_f * g.r + g.pad_y) * scale_y)), py1 + 1, proto.h);
+
+    cv::Mat roi_proto(py2 - py1, px2 - px1, CV_32F);
+    for (int py = py1; py < py2; ++py) {
+      float* dst_row = roi_proto.ptr<float>(py - py1);
+      for (int px = px1; px < px2; ++px) {
+        const std::int8_t* p = proto.data + (py * proto.w + px) * kNumMaskCoeffs;
+        float sum = 0.0f;
+        for (int k = 0; k < kNumMaskCoeffs; ++k) {
+          sum += cand.coeffs[k] * (static_cast<float>(p[k]) * proto.scale);
+        }
+        dst_row[px - px1] = sum;
+      }
+    }
+
+    const int bx1 = static_cast<int>(std::floor(bx1_f));
+    const int by1 = static_cast<int>(std::floor(by1_f));
+    const int bw = std::max(1, static_cast<int>(std::ceil(bx2_f)) - bx1);
+    const int bh = std::max(1, static_cast<int>(std::ceil(by2_f)) - by1);
+
+    cv::Mat roi_resized;
+    cv::resize(roi_proto, roi_resized, cv::Size(bw, bh), 0, 0, cv::INTER_LINEAR);
 
     cv::Mat binary_mask = cv::Mat::zeros(g.frame_h, g.frame_w, CV_8U);
-    const int bx1 = std::clamp(static_cast<int>(std::floor(cand.box.x)), 0, g.frame_w);
-    const int by1 = std::clamp(static_cast<int>(std::floor(cand.box.y)), 0, g.frame_h);
-    const int bx2 = std::clamp(static_cast<int>(std::ceil(cand.box.x + cand.box.width)), 0, g.frame_w);
-    const int by2 = std::clamp(static_cast<int>(std::ceil(cand.box.y + cand.box.height)), 0, g.frame_h);
-
-    for (int r = by1; r < by2; ++r) {
-      const float* src_row = resized.ptr<float>(r);
-      uint8_t* dst_row = binary_mask.ptr<uint8_t>(r);
-      for (int c = bx1; c < bx2; ++c) {
+    for (int r = 0; r < bh; ++r) {
+      const float* src_row = roi_resized.ptr<float>(r);
+      uint8_t* dst_row = binary_mask.ptr<uint8_t>(by1 + r) + bx1;
+      for (int c = 0; c < bw; ++c) {
         if (src_row[c] > 0.0f) {
           dst_row[c] = 255;
         }

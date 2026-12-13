@@ -64,8 +64,8 @@ struct DpuEngine::Impl {
 
     runner_ = vart::Runner::create_runner(dpu_subgraph, "run");
     auto in_tensors = runner_->get_input_tensors();
-    auto out_tensors = runner_->get_output_tensors();
-    if (in_tensors.size() != 1 || out_tensors.size() != 10) {
+    out_tensors_ = runner_->get_output_tensors();
+    if (in_tensors.size() != 1 || out_tensors_.size() != 10) {
       throw std::runtime_error("Expected 1 input and 10 output tensors for YOLOv8-seg");
     }
 
@@ -75,20 +75,24 @@ struct DpuEngine::Impl {
     in_w_ = in_shape[2];
     in_scale_ = std::ldexp(1.0f, fix_point_of(in_tensor_));
 
-    // Pre-allocate I/O buffers once to avoid per-frame heap allocations.
+    // Pre-allocate I/O buffers and TensorBuffers once to avoid per-frame allocations.
     in_buf_.resize(static_cast<std::size_t>(in_h_) * in_w_ * 3);
     letterbox_bgr_.create(in_h_, in_w_, CV_8UC3);
+    in_tb_ = vart::alloc_cpu_flat_tensor_buffer(in_tensor_);
 
-    // Group the 10 output tensors into 1 proto tensor + 3 (box, cls, mask) strides.
-    out_bufs_.resize(out_tensors.size());
-    out_scales_.resize(out_tensors.size());
+    out_bufs_.resize(out_tensors_.size());
+    out_scales_.resize(out_tensors_.size());
+    out_tbs_.reserve(out_tensors_.size());
+    out_ptrs_.reserve(out_tensors_.size());
     std::map<int, StrideOutputs> stride_map;
 
-    for (std::size_t i = 0; i < out_tensors.size(); ++i) {
-      const auto* t = out_tensors[i];
+    for (std::size_t i = 0; i < out_tensors_.size(); ++i) {
+      const auto* t = out_tensors_[i];
       const auto shape = t->get_shape();
       out_scales_[i] = scale_of(t);
       out_bufs_[i].resize(t->get_element_num());
+      out_tbs_.push_back(vart::alloc_cpu_flat_tensor_buffer(t));
+      out_ptrs_.push_back(out_tbs_.back().get());
 
       const int h = shape[1];
       const int w = shape[2];
@@ -144,24 +148,16 @@ struct DpuEngine::Impl {
       in_buf_[i] = static_cast<std::int8_t>(std::clamp(q, -128, 127));
     }
 
-    auto in_tb = vart::alloc_cpu_flat_tensor_buffer(in_tensor_);
-    std::memcpy(reinterpret_cast<void*>(in_tb->data().first),
+    std::memcpy(reinterpret_cast<void*>(in_tb_->data().first),
                 in_buf_.data(), in_buf_.size());
-    std::vector<std::unique_ptr<vart::TensorBuffer>> out_tbs;
-    std::vector<vart::TensorBuffer*> out_ptrs;
-    auto out_tensors = runner_->get_output_tensors();
-    for (std::size_t i = 0; i < out_tensors.size(); ++i) {
-      out_tbs.push_back(vart::alloc_cpu_flat_tensor_buffer(out_tensors[i]));
-      out_ptrs.push_back(out_tbs.back().get());
-    }
 
     // 2. Run synchronous DPU inference via VART async API.
-    auto job = runner_->execute_async({in_tb.get()}, out_ptrs);
+    auto job = runner_->execute_async({in_tb_.get()}, out_ptrs_);
     runner_->wait(job.first, -1);
 
-    for (std::size_t i = 0; i < out_tensors.size(); ++i) {
+    for (std::size_t i = 0; i < out_tensors_.size(); ++i) {
       std::memcpy(out_bufs_[i].data(),
-                  reinterpret_cast<const void*>(out_tbs[i]->data().first),
+                  reinterpret_cast<const void*>(out_tbs_[i]->data().first),
                   out_bufs_[i].size());
     }
 
@@ -206,6 +202,10 @@ struct DpuEngine::Impl {
   std::unique_ptr<xir::Graph> graph_;
   std::unique_ptr<vart::Runner> runner_;
   const xir::Tensor* in_tensor_ = nullptr;
+  std::vector<const xir::Tensor*> out_tensors_;
+  std::unique_ptr<vart::TensorBuffer> in_tb_;
+  std::vector<std::unique_ptr<vart::TensorBuffer>> out_tbs_;
+  std::vector<vart::TensorBuffer*> out_ptrs_;
   int in_h_ = 640;
   int in_w_ = 640;
   float in_scale_ = 1.0f;
