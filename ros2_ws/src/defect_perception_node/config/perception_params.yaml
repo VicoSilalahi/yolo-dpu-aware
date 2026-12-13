@@ -3,4 +3,4 @@ defect_perception_node:
     conf_thresh: 0.45
     iou_thresh: 0.45
     geometry_timeout_ms: 500
-    publish_annotated_image: true
+    publish_annotated_image: false
