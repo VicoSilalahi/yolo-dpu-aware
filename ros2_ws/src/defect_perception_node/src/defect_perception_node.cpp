@@ -28,6 +28,7 @@ class DefectPerceptionNode : public rclcpp::Node {
     geometry_timeout_ms_ = this->declare_parameter<int>("geometry_timeout_ms", 500);
     publish_annotated_image_ =
         this->declare_parameter<bool>("publish_annotated_image", true);
+    publish_masks_ = this->declare_parameter<bool>("publish_masks", false);
 
     engine_ = std::make_unique<DpuEngine>(model_path_);
     if (engine_->is_stub()) {
@@ -118,7 +119,9 @@ class DefectPerceptionNode : public rclcpp::Node {
       dm.length_cm = metrics.length_cm;
       dm.orientation_deg = metrics.orientation_deg;
       dm.area_cm2 = metrics.area_cm2;
-      dm.mask = *cv_bridge::CvImage(msg->header, "mono8", det.mask).toImageMsg();
+      if (publish_masks_) {
+        dm.mask = *cv_bridge::CvImage(msg->header, "mono8", det.mask).toImageMsg();
+      }
       out_msg.detections.push_back(std::move(dm));
     }
 
@@ -137,6 +140,7 @@ class DefectPerceptionNode : public rclcpp::Node {
   float iou_thresh_ = 0.45f;
   int geometry_timeout_ms_ = 500;
   bool publish_annotated_image_ = true;
+  bool publish_masks_ = false;
   std::size_t frame_count_ = 0;
 
   std::unique_ptr<DpuEngine> engine_;
