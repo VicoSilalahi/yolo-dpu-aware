@@ -74,6 +74,11 @@ struct DpuEngine::Impl {
     in_h_ = in_shape[1];
     in_w_ = in_shape[2];
     in_scale_ = std::ldexp(1.0f, fix_point_of(in_tensor_));
+    const float norm_scale = in_scale_ / 255.0f;
+    for (int v = 0; v < 256; ++v) {
+      int q = static_cast<int>(std::lrint(static_cast<float>(v) * norm_scale));
+      in_lut_[v] = static_cast<std::int8_t>(std::clamp(q, -128, 127));
+    }
 
     // Pre-allocate I/O buffers and TensorBuffers once to avoid per-frame allocations.
     in_buf_.resize(static_cast<std::size_t>(in_h_) * in_w_ * 3);
@@ -142,10 +147,8 @@ struct DpuEngine::Impl {
 
     const std::uint8_t* src = rgb.ptr<std::uint8_t>();
     const std::size_t n = in_buf_.size();
-    const float norm_scale = in_scale_ / 255.0f;
     for (std::size_t i = 0; i < n; ++i) {
-      int q = static_cast<int>(std::lrint(static_cast<float>(src[i]) * norm_scale));
-      in_buf_[i] = static_cast<std::int8_t>(std::clamp(q, -128, 127));
+      in_buf_[i] = in_lut_[src[i]];
     }
 
     std::memcpy(reinterpret_cast<void*>(in_tb_->data().first),
@@ -209,6 +212,7 @@ struct DpuEngine::Impl {
   int in_h_ = 640;
   int in_w_ = 640;
   float in_scale_ = 1.0f;
+  std::int8_t in_lut_[256]{};
   cv::Mat letterbox_bgr_;
   std::vector<std::int8_t> in_buf_;
   std::vector<std::vector<std::int8_t>> out_bufs_;
