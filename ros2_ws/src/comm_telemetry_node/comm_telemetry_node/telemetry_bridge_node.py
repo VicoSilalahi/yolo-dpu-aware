@@ -154,7 +154,7 @@ class TelemetryBridgeNode(Node):
                 'length_cm': float(d.length_cm),
                 'area_cm2': float(d.area_cm2),
             }
-            for d in msg.defects
+            for d in msg.detections
         ]
         txt = json.dumps({'type': 'defects', 'defects': items}).encode('utf-8')
         asyncio.run_coroutine_threadsafe(self._broadcast_ws(txt, opcode=0x1), self._loop)
