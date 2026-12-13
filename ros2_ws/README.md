@@ -43,7 +43,17 @@ Ubuntu 22.04 Kria apt feeds default to Vitis AI 2.5, so we install the **Vitis A
    git clone <your-repo-url> && cd yolo-dpu-aware
    git checkout feat/ros2-subsystems
    ```
-2. Place your Vitis AI 3.5 `arm64` Jammy runtime `.deb` packages (`libunilog`, `libxir`, `libtarget-factory`, `libvart`) into `ros2_ws/docker/vitis_ai_debs/`.
+2. Download and extract the Vitis AI 3.5 `arm64` runtime `.deb` packages (`libunilog`, `libxir`, `libtarget-factory`, `libvart`) into `ros2_ws/docker/vitis_ai_debs/`:
+   ```bash
+   mkdir -p ~/vai35_tmp && cd ~/vai35_tmp
+   wget -O vitis-ai-runtime-3.5.0.tar.gz \
+     "https://www.xilinx.com/bin/public/openDownload?filename=vitis-ai-runtime-3.5.0.tar.gz"
+   tar -xzvf vitis-ai-runtime-3.5.0.tar.gz
+
+   mkdir -p ~/yolo-dpu-aware/ros2_ws/docker/vitis_ai_debs
+   find ~/vai35_tmp -name "*.deb" -exec cp {} ~/yolo-dpu-aware/ros2_ws/docker/vitis_ai_debs/ \;
+   ```
+   *(If `openDownload` requires a browser login, download `vitis-ai-runtime-3.5.0.tar.gz` on your PC and `scp` it to the KV260.)*
 3. Build the `kv260-ros2:humble` image:
    ```bash
    cd ros2_ws/docker
