@@ -14,7 +14,7 @@ import cv2
 import numpy as np
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import Image
 
 from inspection_interfaces.msg import DefectAck, DefectArray, DefectRecord, LinkHealth
@@ -99,7 +99,7 @@ class TelemetryBridgeNode(Node):
         image_topic = self.get_parameter('image_topic').value
         self.create_subscription(DefectRecord, records_topic, self._on_record, 10)
         self.create_subscription(DefectArray, defects_topic, self._on_defects, 10)
-        self.create_subscription(Image, image_topic, self._on_image, 1)
+        self.create_subscription(Image, image_topic, self._on_image, qos_profile_sensor_data)
         self.create_timer(1.0, self._publish_health)
 
         t = threading.Thread(target=self._run_ws_thread, daemon=True)
