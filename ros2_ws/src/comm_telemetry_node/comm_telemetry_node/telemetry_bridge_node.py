@@ -17,7 +17,7 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
 
-from inspection_interfaces.msg import DefectAck, DefectRecord, LinkHealth
+from inspection_interfaces.msg import DefectAck, DefectArray, DefectRecord, LinkHealth
 
 _WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
@@ -65,12 +65,13 @@ class TelemetryBridgeNode(Node):
     def __init__(self) -> None:
         super().__init__('telemetry_bridge_node')
         self.declare_parameter('records_topic', '/inspection/records')
+        self.declare_parameter('defects_topic', '/inspection/defects')
         self.declare_parameter('image_topic', '/camera/color/image_raw')
         self.declare_parameter('ws_host', '0.0.0.0')
         self.declare_parameter('ws_port', 8765)
         self.declare_parameter('gs_ip', '127.0.0.1')
         self.declare_parameter('udp_port', 5600)
-        self.declare_parameter('preview_fps', 10.0)
+        self.declare_parameter('preview_fps', 5.0)
 
         self._ws_host = self.get_parameter('ws_host').value
         self._ws_port = int(self.get_parameter('ws_port').value)
@@ -94,8 +95,10 @@ class TelemetryBridgeNode(Node):
         self._ack_pub = self.create_publisher(DefectAck, '/telemetry/defect_ack', 10)
 
         records_topic = self.get_parameter('records_topic').value
+        defects_topic = self.get_parameter('defects_topic').value
         image_topic = self.get_parameter('image_topic').value
         self.create_subscription(DefectRecord, records_topic, self._on_record, 10)
+        self.create_subscription(DefectArray, defects_topic, self._on_defects, 10)
         self.create_subscription(Image, image_topic, self._on_image, 1)
         self.create_timer(1.0, self._publish_health)
 
@@ -140,6 +143,22 @@ class TelemetryBridgeNode(Node):
         if self._loop is not None:
             asyncio.run_coroutine_threadsafe(self._broadcast_ws(payload), self._loop)
 
+    def _on_defects(self, msg: DefectArray) -> None:
+        if self._loop is None:
+            return
+        items = [
+            {
+                'class_name': d.class_name,
+                'confidence': float(d.confidence),
+                'bbox_xyxy': [float(v) for v in d.bbox_xyxy],
+                'length_cm': float(d.length_cm),
+                'area_cm2': float(d.area_cm2),
+            }
+            for d in msg.defects
+        ]
+        txt = json.dumps({'type': 'defects', 'defects': items}).encode('utf-8')
+        asyncio.run_coroutine_threadsafe(self._broadcast_ws(txt, opcode=0x1), self._loop)
+
     def _on_image(self, msg: Image) -> None:
         if self._link_state >= LinkHealth.DEGRADED:
             return
@@ -169,8 +188,8 @@ class TelemetryBridgeNode(Node):
                 ws_preview = struct.pack('>I', 0) + jpeg_bytes
                 asyncio.run_coroutine_threadsafe(self._broadcast_ws(ws_preview), self._loop)
 
-    async def _broadcast_ws(self, payload: bytes) -> None:
-        frame = _ws_pack_frame(0x2, payload)
+    async def _broadcast_ws(self, payload: bytes, opcode: int = 0x2) -> None:
+        frame = _ws_pack_frame(opcode, payload)
         with self._ws_clients_lock:
             targets = list(self._ws_clients)
         for writer in targets:

@@ -43,12 +43,21 @@ async def _ws_client(host: str, port: int, out_dir: str, stop_evt: threading.Eve
     uri = f'ws://{host}:{port}/ws'
     print(f'[WS] Connecting to {uri} ...')
     preview_frames = 0
+    latest_defects = []
     async with websockets.connect(uri, max_size=4 * 1024 * 1024) as ws:
         print('[WS] Connected!')
         while not stop_evt.is_set():
             try:
                 raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
             except asyncio.TimeoutError:
+                continue
+            if isinstance(raw, str):
+                try:
+                    msg = json.loads(raw)
+                    if msg.get('type') == 'defects':
+                        latest_defects = msg.get('defects', [])
+                except Exception:
+                    pass
                 continue
             if not isinstance(raw, bytes) or len(raw) < 4:
                 continue
@@ -59,11 +68,20 @@ async def _ws_client(host: str, port: int, out_dir: str, stop_evt: threading.Eve
                 if not headless:
                     img = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
                     if img is not None:
+                        sx, sy = 480.0 / 640.0, 360.0 / 480.0
+                        for d in latest_defects:
+                            x1, y1, x2, y2 = d.get('bbox_xyxy', [0, 0, 0, 0])
+                            p1 = (int(x1 * sx), int(y1 * sy))
+                            p2 = (int(x2 * sx), int(y2 * sy))
+                            cv2.rectangle(img, p1, p2, (0, 0, 255), 2)
+                            lbl = f"{d.get('class_name')} {d.get('confidence', 0):.2f} L={d.get('length_cm', 0):.1f}cm"
+                            cv2.putText(img, lbl, (p1[0], max(15, p1[1] - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1)
+                        cv2.putText(img, f'Defects: {len(latest_defects)}', (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
                         cv2.imshow('KV260 Live Preview (WS)', img)
                         if cv2.waitKey(1) & 0xFF == ord('q'):
                             stop_evt.set()
                 elif preview_frames % 10 == 0:
-                    print(f'[WS-PREVIEW] Received {preview_frames} frames')
+                    print(f'[WS-PREVIEW] Received {preview_frames} frames (defects={len(latest_defects)})')
                 continue
             meta = json.loads(raw[4:4 + json_len].decode('utf-8'))
             jpeg = raw[4 + json_len:]
