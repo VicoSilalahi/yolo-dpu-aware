@@ -1,109 +1,112 @@
-# ROS 2 Humble Inspection Workspace (`ros2_ws`)
+# ROS 2 Humble Workspace (`ros2_ws`) — KV260 Defect Inspection & Telemetry
 
-This workspace implements Subsystem 3 (`defect_perception_node`), Subsystem 4 (`defect_fusion_storage_node`), and shared messages (`inspection_interfaces`) for concrete facade inspection on the **AMD Kria KV260** running **Ubuntu 22.04 LTS** with **Vitis AI 3.5**.
-
----
-
-## 1. Architecture Overview
-- **PC (`x86_64`):** Quantize and compile `.xmodel` files using **Vitis AI 3.5** (`xilinx/vitis-ai-pytorch-cpu:latest`).
-- **Kria KV260 (`arm64`, Ubuntu 22.04):** Runs `kv260-ros2:humble` (`arm64v8/ros:humble-ros-base-jammy` + Vitis AI 3.5 `arm64` runtime `.deb`s: `libunilog`, `libxir`, `libtarget-factory`, `libvart`).
-- **DPU Overlays Supported:** Both `B3136` (`kv260-smartcam`) and `B4096` (`kv260-benchmark-b4096`).
+Onboard ROS 2 Humble workspace for **AMD Kria KV260** (`B4096` / `B3136` DPU) running Ubuntu 22.04 LTS + Vitis AI 3.5, paired with a standalone Python Ground Station visualizer over Tailscale/LAN.
 
 ---
 
-## 2. Fresh Kria KV260 Ubuntu 22.04 LTS Setup (Host OS)
+## 1. Architecture & Design Rationale ("Why It's Built This Way")
 
-On a freshly flashed **Ubuntu 22.04 LTS for Kria KV260** SD card, keep the host minimal (no ROS 2 or Vitis AI needed on the host itself):
+| Component | Location | Role | Why |
+| :--- | :--- | :--- | :--- |
+| `inspection_interfaces` | `ros2_ws/src/inspection_interfaces/` | Custom `.msg` contracts (`FacadeGeometry`, `DefectMetric`, `DefectArray`, `DefectRecord`, `LinkHealth`, `DefectAck`, `ProximityAlert`) | Decouples perception, 3D fusion/storage, and telemetry per ICD #1 & #2. |
+| `defect_perception_node` | `ros2_ws/src/defect_perception_node/` | YOLOv8-seg DPU inference (`VART`/`XIR`), DFL + bbox-only proto mask decode, physical `cm`/`cm²` quantification | `Release` (`-O3`), 256-entry quantization LUT, pre-allocated `TensorBuffer`s, and bbox-only mask reconstruction achieve **10.9 FPS** on `B4096` (vs `5.6 FPS` unoptimized). |
+| `defect_fusion_storage_node` | `ros2_ws/src/defect_fusion_storage_node/` | TF2 3D back-projection, 0.30 m spatial deduplication, SQLite3 WAL + JPEG snapshot store | Keeps evidence self-contained onboard even if the wireless link drops. |
+| `comm_telemetry_node` | `ros2_ws/src/comm_telemetry_node/` | Built-in `asyncio` RFC 6455 WebSocket server (`:8765`), `1 Hz` `LinkHealth`, `480×360` preview | Built-in `asyncio` avoids `python3-websockets` version mismatches; `json_len=0` WS preview frames work through WSL2 NAT without UDP port forwarding. |
+| `ground_station/visualizer.py` | `ground_station/` (PC) | Standalone Python client: receives `[4B len][JSON][JPEG]` records, sends ACKs, overlays live `DefectArray` boxes | Runs directly on PC/WSL2 without ROS 2 or C++ build tools. |
 
+---
+
+## 2. Fresh Kria KV260 Setup (Ubuntu 22.04 LTS)
+
+### 2.1 Initial OS, `apt`, & Xilinx Hardware Setup
+1. **Force IPv4 for `apt` (fixes slow/stalled IPv6 mirrors on Kria):**
+   ```bash
+   echo 'Acquire::ForceIPv4 "true";' | sudo tee /etc/apt/apt.conf.d/99force-ipv4
+   sudo apt update && sudo apt upgrade -y
+   ```
+2. **Install Xilinx Kria config, `xmutil` overlays, and Docker:**
+   ```bash
+   sudo snap install xlnx-config --classic --channel=2.x
+   sudo xlnx-config.sysinit
+   sudo apt install -y docker.io git
+   sudo usermod -aG docker $USER
+   newgrp docker
+   ```
+3. **Verify DPU overlays:**
+   ```bash
+   sudo xmutil listapps
+   # Expect: kv260-benchmark-b4096, kv260-smartcam (b3136)
+   ```
+
+### 2.2 Vitis AI 3.5 Runtime `.deb`s & Docker Image (`kv260-ros2:humble`)
+Vitis AI 3.5 ships `.rpm`s for `aarch64`. Convert them to `.deb`s with `alien -d` and place them in `ros2_ws/docker/vitis_ai_debs/` before building:
 ```bash
-# 1. Update apt and install Kria hardware config + DPU firmware + Docker
-sudo apt update && sudo apt upgrade -y
-sudo snap install xlnx-config --classic --channel=2.x
-sudo xlnx-config.sysinit
-sudo apt install -y docker.io git xlnx-firmware-kv260-smartcam xlnx-firmware-kv260-benchmark-b4096
-
-# 2. Allow your user to run Docker without sudo (log out and back in after)
-sudo usermod -aG docker $USER
+cd ~/yolo-dpu-aware/ros2_ws/docker
+docker build -f Dockerfile.kv260-ros2 -t kv260-ros2:humble .
 ```
+> **Why `glog 0.5.0`, `boost_filesystem 1.80.0`, and `libxrt_shim.so` are needed:**  
+> Vitis AI 3.5's converted `.rpm`s link against `libglog.so.0`, `libboost_filesystem.so.1.80.0`, and `xclIPSetReadRange` (absent in Kria's XRT 2.13.0). `Dockerfile.kv260-ros2` + `libxrt_shim.so` (via `LD_PRELOAD`) resolve all three cleanly.
 
-Verify available DPU overlays:
+---
+
+## 3. Building the Workspace
+
+### On `x86_64` PC (Stub Mode + Unit Tests)
 ```bash
-sudo xmutil listapps
-```
-You should see `kv260-smartcam` (`B3136`) and/or `kv260-benchmark-b4096` (`B4096`).
-
----
-
-## 3. Build the `kv260-ros2:humble` Docker Image (on KV260)
-
-Ubuntu 22.04 Kria apt feeds default to Vitis AI 2.5, so we install the **Vitis AI 3.5 `arm64` Jammy runtime `.deb`s** directly inside the ROS 2 Humble container:
-
-1. Clone this repo on the KV260 and switch to `feat/ros2-subsystems`:
-   ```bash
-   git clone <your-repo-url> && cd yolo-dpu-aware
-   git checkout feat/ros2-subsystems
-   ```
-2. Download and extract the Vitis AI 3.5 `arm64` runtime `.deb` packages (`libunilog`, `libxir`, `libtarget-factory`, `libvart`) into `ros2_ws/docker/vitis_ai_debs/`:
-   ```bash
-   mkdir -p ~/vai35_tmp && cd ~/vai35_tmp
-   wget -O vitis-ai-runtime-3.5.0.tar.gz \
-     "https://www.xilinx.com/bin/public/openDownload?filename=vitis-ai-runtime-3.5.0.tar.gz"
-   tar -xzvf vitis-ai-runtime-3.5.0.tar.gz
-
-   mkdir -p ~/yolo-dpu-aware/ros2_ws/docker/vitis_ai_debs
-   # Convert the aarch64 .rpm packages to .deb using alien:
-   sudo apt install -y alien
-   cd ~/yolo-dpu-aware/ros2_ws/docker/vitis_ai_debs
-   sudo alien -d ~/vai35_tmp/vitis-ai-runtime-3.5.0/2023.1/aarch64/centos/*.rpm
-   ```
-   *(If `openDownload` requires a browser login, download `vitis-ai-runtime-3.5.0.tar.gz` on your PC and `scp` it to the KV260.)*
-3. Build the `kv260-ros2:humble` image:
-   ```bash
-   cd ros2_ws/docker
-   docker build -f Dockerfile.kv260-ros2 -t kv260-ros2:humble .
-   ```
-
----
-
-## 4. Load the DPU Overlay, Build In-Situ & Launch
-
-1. From the repo root, load the target DPU overlay (`b3136` or `b4096`) and start the container:
-   ```bash
-   ./ros2_ws/docker/bringup_ros2.sh b3136   # loads kv260-smartcam (B3136)
-   # or:
-   ./ros2_ws/docker/bringup_ros2.sh b4096   # loads kv260-benchmark-b4096 (B4096)
-   ```
-2. Inside the container (`/workspace/ros2_ws`), verify the DPU is visible:
-   ```bash
-   xdputil query
-   ```
-3. Build all three ROS 2 packages with VART/XIR enabled:
-   ```bash
-   source /opt/ros/humble/setup.bash
-   colcon build --cmake-args -DENABLE_DPU=ON
-   source install/setup.bash
-   ```
-4. Launch the inspection pipeline:
-   ```bash
-   ros2 launch defect_perception_node inspection_pipeline.launch.py dpu_arch:=b3136
-   # or for B4096:
-   ros2 launch defect_perception_node inspection_pipeline.launch.py dpu_arch:=b4096
-   ```
-
----
-
-## 5. `x86_64` Laptop Development & Unit Tests (`ENABLE_DPU=OFF`)
-
-```bash
-cd ros2_ws
+cd ~/yolo-dpu-aware/ros2_ws
 source /opt/ros/humble/setup.bash
 colcon build --cmake-args -DENABLE_DPU=OFF
 colcon test --packages-select defect_perception_node defect_fusion_storage_node
 colcon test-result --verbose
 ```
 
-For bench testing without Subsystem 1 & 2 nodes:
+### On KV260 (Inside `kv260-ros2:humble` Container)
 ```bash
-source install/setup.bash
-ros2 launch defect_perception_node inspection_pipeline.launch.py mock_geometry:=true
+cd /workspace/ros2_ws
+source /opt/ros/humble/setup.bash
+colcon build --cmake-args -DENABLE_DPU=ON
 ```
+*(Both C++ packages default `CMAKE_BUILD_TYPE` to `Release` (`-O3`) when unset.)*
+
+---
+
+## 4. Running End-to-End (KV260 ↔ PC over Tailscale)
+
+### Terminal 1 (KV260 — Docker + Perception & Storage)
+```bash
+cd ~/yolo-dpu-aware
+./ros2_ws/docker/bringup_ros2.sh b4096
+```
+Inside the container:
+```bash
+cd /workspace/ros2_ws
+source /opt/ros/humble/setup.bash && source install/setup.bash
+LD_PRELOAD=/usr/local/lib/libxrt_shim.so ros2 launch defect_perception_node inspection_pipeline.launch.py dpu_arch:=b4096 mock_geometry:=true
+```
+
+### Terminal 2 (KV260 — Telemetry Bridge)
+```bash
+docker exec -it $(docker ps -q --filter ancestor=kv260-ros2:humble | head -n1) bash
+source /opt/ros/humble/setup.bash && source /workspace/ros2_ws/install/setup.bash
+ros2 run comm_telemetry_node telemetry_bridge_node
+```
+
+### Terminal 3 (PC — Ground Station Visualizer)
+```bash
+pip install websockets opencv-python
+python3 ground_station/visualizer.py --host <KV260_TAILSCALE_IP>
+```
+*(Snapshots are saved to `ground_station/received_defects/`. Use `--headless` if no X11/GUI display is available.)*
+
+---
+
+## 5. Troubleshooting
+
+| Symptom | Cause | Fix |
+| :--- | :--- | :--- |
+| `libglog.so.0` or `libboost_filesystem.so.1.80.0` not found | Ephemeral container missing Vitis AI 3.5 deps | Install `glog 0.5.0` / `boost_filesystem 1.80.0`, run `ldconfig`, and `docker commit` to `kv260-ros2:humble`. |
+| `undefined symbol: xclIPSetReadRange` | Vitis AI 3.5 `libvart-xrt-device-handle.so.3` vs XRT 2.13.0 | Preload `/usr/local/lib/libxrt_shim.so` via `LD_PRELOAD=/usr/local/lib/libxrt_shim.so`. |
+| **1,079 random overlapping boxes** | Wrong `.xmodel` (80-class COCO) loaded or `xmodel_path` used instead of `model_path` | Use `model_path:=...` (or default `b4096`/`b3136` which now points to `yolov8n_seg_concrete_2cls_kv260_*.xmodel`). |
+| **Low FPS (~5 FPS) on `b4096`** | Unoptimized `-O0` CMake build | Ensure `CMAKE_BUILD_TYPE=Release` (`-O3`, now default in `CMakeLists.txt`). |
+| **Python test publisher stuck at 1.0 FPS** | `rclpy` `msg.data = bytes` copies byte-by-byte in Python | Use `array.array('B')` (`msg._data = arr`) in Python publishers. |
+| **No preview video in WSL2** | `SensorDataQoS` mismatch or WSL2 NAT blocking UDP `:5600` | `telemetry_bridge_node` now uses `SensorDataQoS` and streams `json_len=0` preview frames over WebSocket. |
