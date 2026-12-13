@@ -1,5 +1,7 @@
 # YOLOv8-Seg on AMD Kria KV260 (DPUCZDX8G)
 
+> **Newer ROS 2 Humble Runner (`ros2_ws/`):** For the containerized ROS 2 Humble pipeline (`defect_perception_node` + `defect_fusion_storage_node`) on **Kria KV260 Ubuntu 22.04 LTS + Vitis AI 3.5** (supporting both `B3136` and `B4096`), see [`ros2_ws/README.md`](ros2_ws/README.md).
+
 A DPU-aware fork of Ultralytics YOLOv8-seg, modified so the full network compiles to an
 AMD/Xilinx `DPUCZDX8G` hardware binary (`.xmodel`) and runs on the Kria KV260.
 
