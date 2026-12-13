@@ -21,12 +21,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Build Boost 1.80.0 filesystem (required by Vitis AI 3.5 libunilog.so.3 on Jammy)
 RUN cd /tmp && \
-    wget -q https://github.com/boostorg/boost/releases/download/boost-1.80.0/boost-1.80.0.tar.gz && \
-    tar -xzf boost-1.80.0.tar.gz && cd boost-1.80.0 && \
+    wget -q https://downloads.sourceforge.net/project/boost/boost/1.80.0/boost_1_80_0.tar.gz && \
+    tar -xzf boost_1_80_0.tar.gz && cd boost_1_80_0 && \
     ./bootstrap.sh --with-libraries=filesystem --prefix=/usr/local && \
     ./b2 -j4 install && \
     ldconfig && \
-    rm -rf /tmp/boost-1.80.0*
+    rm -rf /tmp/boost_1_80_0*
 
 # Ubuntu 22.04-compatible Vitis AI 3.0+ arm64 runtime libraries (libxir, libvart, target-factory, unilog).
 # Place Vitis AI 3.0+ Jammy arm64 .deb packages in ros2_ws/docker/vitis_ai_debs/ if building offline,
