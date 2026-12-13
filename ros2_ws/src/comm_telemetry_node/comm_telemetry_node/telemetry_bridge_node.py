@@ -158,11 +158,16 @@ class TelemetryBridgeNode(Node):
 
         small = cv2.resize(img, (480, 360))
         ok, enc = cv2.imencode('.jpg', small, [cv2.IMWRITE_JPEG_QUALITY, 70])
-        if ok and len(enc) < 60000:
-            try:
-                self._udp_sock.sendto(enc.tobytes(), (self._gs_ip, self._udp_port))
-            except OSError:
-                pass
+        if ok:
+            jpeg_bytes = enc.tobytes()
+            if len(jpeg_bytes) < 60000:
+                try:
+                    self._udp_sock.sendto(jpeg_bytes, (self._gs_ip, self._udp_port))
+                except OSError:
+                    pass
+            if self._loop is not None:
+                ws_preview = struct.pack('>I', 0) + jpeg_bytes
+                asyncio.run_coroutine_threadsafe(self._broadcast_ws(ws_preview), self._loop)
 
     async def _broadcast_ws(self, payload: bytes) -> None:
         frame = _ws_pack_frame(0x2, payload)

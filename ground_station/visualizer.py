@@ -38,10 +38,11 @@ def _udp_preview_loop(port: int, stop_evt: threading.Event, headless: bool) -> N
         cv2.destroyAllWindows()
 
 
-async def _ws_client(host: str, port: int, out_dir: str, stop_evt: threading.Event) -> None:
+async def _ws_client(host: str, port: int, out_dir: str, stop_evt: threading.Event, headless: bool) -> None:
     os.makedirs(out_dir, exist_ok=True)
     uri = f'ws://{host}:{port}/ws'
     print(f'[WS] Connecting to {uri} ...')
+    preview_frames = 0
     async with websockets.connect(uri, max_size=4 * 1024 * 1024) as ws:
         print('[WS] Connected!')
         while not stop_evt.is_set():
@@ -52,6 +53,18 @@ async def _ws_client(host: str, port: int, out_dir: str, stop_evt: threading.Eve
             if not isinstance(raw, bytes) or len(raw) < 4:
                 continue
             (json_len,) = struct.unpack('>I', raw[:4])
+            if json_len == 0:
+                jpeg = raw[4:]
+                preview_frames += 1
+                if not headless:
+                    img = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+                    if img is not None:
+                        cv2.imshow('KV260 Live Preview (WS)', img)
+                        if cv2.waitKey(1) & 0xFF == ord('q'):
+                            stop_evt.set()
+                elif preview_frames % 10 == 0:
+                    print(f'[WS-PREVIEW] Received {preview_frames} frames')
+                continue
             meta = json.loads(raw[4:4 + json_len].decode('utf-8'))
             jpeg = raw[4 + json_len:]
             uuid = meta.get('defect_uuid', 'unknown')
@@ -87,7 +100,7 @@ def main() -> None:
     )
     udp_t.start()
     try:
-        asyncio.run(_ws_client(args.host, args.ws_port, args.out_dir, stop_evt))
+        asyncio.run(_ws_client(args.host, args.ws_port, args.out_dir, stop_evt, args.headless))
     except KeyboardInterrupt:
         pass
     finally:
