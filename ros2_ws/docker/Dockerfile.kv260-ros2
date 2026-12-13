@@ -20,8 +20,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Build Boost 1.80.0 filesystem (required by Vitis AI 3.5 libunilog.so.3 on Jammy)
+COPY boost_1_80_0.tar.gz /tmp/boost_1_80_0.tar.gz
 RUN cd /tmp && \
-    wget -q https://downloads.sourceforge.net/project/boost/boost/1.80.0/boost_1_80_0.tar.gz && \
     tar -xzf boost_1_80_0.tar.gz && cd boost_1_80_0 && \
     ./bootstrap.sh --with-libraries=filesystem --prefix=/usr/local && \
     ./b2 -j4 install && \
