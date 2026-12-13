@@ -9,6 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     pkg-config \
     python3-colcon-common-extensions \
+    libboost-filesystem1.74.0 \
     libgoogle-glog-dev \
     libopencv-dev \
     libsqlite3-dev \
