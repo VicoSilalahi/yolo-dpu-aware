@@ -147,7 +147,7 @@ class TelemetryBridgeNode(Node):
             except Exception:
                 pass
 
-    async def _ws_handler(self, websocket) -> None:
+    async def _ws_handler(self, websocket, _path=None) -> None:
         with self._ws_clients_lock:
             self._ws_clients.add(websocket)
         self.get_logger().info('Ground Station WebSocket connected')
