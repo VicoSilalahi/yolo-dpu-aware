@@ -51,7 +51,10 @@ Ubuntu 22.04 Kria apt feeds default to Vitis AI 2.5, so we install the **Vitis A
    tar -xzvf vitis-ai-runtime-3.5.0.tar.gz
 
    mkdir -p ~/yolo-dpu-aware/ros2_ws/docker/vitis_ai_debs
-   find ~/vai35_tmp -name "*.deb" -exec cp {} ~/yolo-dpu-aware/ros2_ws/docker/vitis_ai_debs/ \;
+   # Convert the aarch64 .rpm packages to .deb using alien:
+   sudo apt install -y alien
+   cd ~/yolo-dpu-aware/ros2_ws/docker/vitis_ai_debs
+   sudo alien -d ~/vai35_tmp/vitis-ai-runtime-3.5.0/2023.1/aarch64/centos/*.rpm
    ```
    *(If `openDownload` requires a browser login, download `vitis-ai-runtime-3.5.0.tar.gz` on your PC and `scp` it to the KV260.)*
 3. Build the `kv260-ros2:humble` image:
