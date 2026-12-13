@@ -71,7 +71,7 @@ class TelemetryBridgeNode(Node):
         self.declare_parameter('ws_port', 8765)
         self.declare_parameter('gs_ip', '127.0.0.1')
         self.declare_parameter('udp_port', 5600)
-        self.declare_parameter('preview_fps', 5.0)
+        self.declare_parameter('preview_fps', 10.0)
 
         self._ws_host = self.get_parameter('ws_host').value
         self._ws_port = int(self.get_parameter('ws_port').value)
@@ -156,7 +156,8 @@ class TelemetryBridgeNode(Node):
             }
             for d in msg.detections
         ]
-        txt = json.dumps({'type': 'defects', 'defects': items}).encode('utf-8')
+        stamp_ns = int(msg.header.stamp.sec) * 1_000_000_000 + int(msg.header.stamp.nanosec)
+        txt = json.dumps({'type': 'defects', 'stamp_ns': stamp_ns, 'defects': items}).encode('utf-8')
         asyncio.run_coroutine_threadsafe(self._broadcast_ws(txt, opcode=0x1), self._loop)
 
     def _on_image(self, msg: Image) -> None:
@@ -176,7 +177,7 @@ class TelemetryBridgeNode(Node):
             return
 
         small = cv2.resize(img, (480, 360))
-        ok, enc = cv2.imencode('.jpg', small, [cv2.IMWRITE_JPEG_QUALITY, 70])
+        ok, enc = cv2.imencode('.jpg', small, [cv2.IMWRITE_JPEG_QUALITY, 60])
         if ok:
             jpeg_bytes = enc.tobytes()
             if len(jpeg_bytes) < 60000:
@@ -185,7 +186,8 @@ class TelemetryBridgeNode(Node):
                 except OSError:
                     pass
             if self._loop is not None:
-                ws_preview = struct.pack('>I', 0) + jpeg_bytes
+                stamp_ns = int(msg.header.stamp.sec) * 1_000_000_000 + int(msg.header.stamp.nanosec)
+                ws_preview = struct.pack('>IQ', 0, stamp_ns) + jpeg_bytes
                 asyncio.run_coroutine_threadsafe(self._broadcast_ws(ws_preview), self._loop)
 
     async def _broadcast_ws(self, payload: bytes, opcode: int = 0x2) -> None:

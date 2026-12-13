@@ -89,6 +89,8 @@ LD_PRELOAD=/usr/local/lib/libxrt_shim.so ros2 launch defect_perception_node insp
 docker exec -it $(docker ps -q --filter ancestor=kv260-ros2:humble | head -n1) bash
 source /opt/ros/humble/setup.bash && source /workspace/ros2_ws/install/setup.bash
 ros2 run comm_telemetry_node telemetry_bridge_node
+# Optional smooth 30 FPS preview (while YOLO stays capped at max_fps=10.0):
+# ros2 run comm_telemetry_node telemetry_bridge_node --ros-args -p preview_fps:=30.0
 ```
 
 ### Terminal 3 (PC — Ground Station Visualizer)
@@ -97,6 +99,13 @@ pip install websockets opencv-python
 python3 ground_station/visualizer.py --host <KV260_TAILSCALE_IP>
 ```
 *(Snapshots are saved to `ground_station/received_defects/`. Use `--headless` if no X11/GUI display is available.)*
+
+### Optional: Local PC Test (Dummy Data, No KV260)
+```bash
+# Terminal 1: ros2 run comm_telemetry_node telemetry_bridge_node
+# Terminal 2: python3 ground_station/dummy_publisher.py
+# Terminal 3: python3 ground_station/visualizer.py --host 127.0.0.1
+```
 
 ### Optional: Terminal 4 (KV260 — Stream `test_concrete_pan.mp4` at 30 FPS)
 ```bash

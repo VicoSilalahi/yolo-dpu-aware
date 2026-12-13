@@ -3,6 +3,7 @@
 
 import argparse
 import asyncio
+from collections import OrderedDict
 import json
 import os
 import socket
@@ -44,6 +45,29 @@ async def _ws_client(host: str, port: int, out_dir: str, stop_evt: threading.Eve
     print(f'[WS] Connecting to {uri} ...')
     preview_frames = 0
     latest_defects = []
+    defects_by_stamp: OrderedDict[int, list] = OrderedDict()
+
+    def _draw_frame(jpeg: bytes, dets: list) -> None:
+        nonlocal preview_frames
+        preview_frames += 1
+        if not headless:
+            img = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if img is not None:
+                sx, sy = 480.0 / 640.0, 360.0 / 480.0
+                for d in dets:
+                    x1, y1, x2, y2 = d.get('bbox_xyxy', [0, 0, 0, 0])
+                    p1 = (int(x1 * sx), int(y1 * sy))
+                    p2 = (int(x2 * sx), int(y2 * sy))
+                    cv2.rectangle(img, p1, p2, (0, 0, 255), 2)
+                    lbl = f"{d.get('class_name')} {d.get('confidence', 0):.2f} L={d.get('length_cm', 0):.1f}cm"
+                    cv2.putText(img, lbl, (p1[0], max(15, p1[1] - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1)
+                cv2.putText(img, f'Defects: {len(dets)}', (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
+                cv2.imshow('KV260 Live Preview (WS)', img)
+                if cv2.waitKey(1) & 0xFF == ord('q'):
+                    stop_evt.set()
+        elif preview_frames % 30 == 0:
+            print(f'[WS-PREVIEW] Received {preview_frames} frames (defects={len(dets)})')
+
     async with websockets.connect(uri, max_size=4 * 1024 * 1024) as ws:
         print('[WS] Connected!')
         while not stop_evt.is_set():
@@ -55,33 +79,22 @@ async def _ws_client(host: str, port: int, out_dir: str, stop_evt: threading.Eve
                 try:
                     msg = json.loads(raw)
                     if msg.get('type') == 'defects':
-                        latest_defects = msg.get('defects', [])
+                        sn = int(msg.get('stamp_ns', 0))
+                        dets = msg.get('defects', [])
+                        latest_defects = dets
+                        defects_by_stamp[sn] = dets
+                        if len(defects_by_stamp) > 30:
+                            defects_by_stamp.popitem(last=False)
                 except Exception:
                     pass
                 continue
             if not isinstance(raw, bytes) or len(raw) < 4:
                 continue
             (json_len,) = struct.unpack('>I', raw[:4])
-            if json_len == 0:
-                jpeg = raw[4:]
-                preview_frames += 1
-                if not headless:
-                    img = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
-                    if img is not None:
-                        sx, sy = 480.0 / 640.0, 360.0 / 480.0
-                        for d in latest_defects:
-                            x1, y1, x2, y2 = d.get('bbox_xyxy', [0, 0, 0, 0])
-                            p1 = (int(x1 * sx), int(y1 * sy))
-                            p2 = (int(x2 * sx), int(y2 * sy))
-                            cv2.rectangle(img, p1, p2, (0, 0, 255), 2)
-                            lbl = f"{d.get('class_name')} {d.get('confidence', 0):.2f} L={d.get('length_cm', 0):.1f}cm"
-                            cv2.putText(img, lbl, (p1[0], max(15, p1[1] - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1)
-                        cv2.putText(img, f'Defects: {len(latest_defects)}', (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
-                        cv2.imshow('KV260 Live Preview (WS)', img)
-                        if cv2.waitKey(1) & 0xFF == ord('q'):
-                            stop_evt.set()
-                elif preview_frames % 10 == 0:
-                    print(f'[WS-PREVIEW] Received {preview_frames} frames (defects={len(latest_defects)})')
+            if json_len == 0 and len(raw) >= 12:
+                (sn,) = struct.unpack('>Q', raw[4:12])
+                dets = defects_by_stamp.get(sn, latest_defects)
+                _draw_frame(raw[12:], dets)
                 continue
             meta = json.loads(raw[4:4 + json_len].decode('utf-8'))
             jpeg = raw[4 + json_len:]

@@ -21,6 +21,7 @@ namespace defect_perception {
 class DefectPerceptionNode : public rclcpp::Node {
  public:
   DefectPerceptionNode() : Node("defect_perception_node") {
+    cv::setNumThreads(1);
     model_path_ = this->declare_parameter<std::string>(
         "model_path", "/workspace/checkpoints/compiled_kv260_b3136/yolov8n_seg_kv260_b3136.xmodel");
     conf_thresh_ = static_cast<float>(this->declare_parameter<double>("conf_thresh", 0.25));
@@ -29,6 +30,7 @@ class DefectPerceptionNode : public rclcpp::Node {
     publish_annotated_image_ =
         this->declare_parameter<bool>("publish_annotated_image", true);
     publish_masks_ = this->declare_parameter<bool>("publish_masks", false);
+    max_fps_ = this->declare_parameter<double>("max_fps", 10.0);
 
     engine_ = std::make_unique<DpuEngine>(model_path_);
     if (engine_->is_stub()) {
@@ -55,6 +57,15 @@ class DefectPerceptionNode : public rclcpp::Node {
 
  private:
   void on_image(const sensor_msgs::msg::Image::ConstSharedPtr& msg) {
+    if (max_fps_ > 0.0) {
+      const auto now = std::chrono::steady_clock::now();
+      const double min_dt_ms = 1000.0 / max_fps_;
+      if (last_infer_tp_.time_since_epoch().count() > 0 &&
+          std::chrono::duration<double, std::milli>(now - last_infer_tp_).count() < min_dt_ms) {
+        return;
+      }
+      last_infer_tp_ = now;
+    }
     if (!latest_geom_.has_value() || !latest_geom_->is_valid) {
       RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
                            "Dropping frame: no valid /facade/geometry");
@@ -141,6 +152,8 @@ class DefectPerceptionNode : public rclcpp::Node {
   int geometry_timeout_ms_ = 500;
   bool publish_annotated_image_ = true;
   bool publish_masks_ = false;
+  double max_fps_ = 10.0;
+  std::chrono::steady_clock::time_point last_infer_tp_;
   std::size_t frame_count_ = 0;
 
   std::unique_ptr<DpuEngine> engine_;
