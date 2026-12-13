@@ -12,11 +12,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgoogle-glog-dev \
     libopencv-dev \
     libsqlite3-dev \
+    wget \
     ros-humble-cv-bridge \
     ros-humble-image-transport \
     ros-humble-tf2-ros \
     ros-humble-tf2-geometry-msgs \
     && rm -rf /var/lib/apt/lists/*
+
+# Build Boost 1.80.0 filesystem (required by Vitis AI 3.5 libunilog.so.3 on Jammy)
+RUN cd /tmp && \
+    wget -q https://archives.boost.io/release/1.80.0/source/boost_1_80_0.tar.gz && \
+    tar -xzf boost_1_80_0.tar.gz && cd boost_1_80_0 && \
+    ./bootstrap.sh --with-libraries=filesystem --prefix=/usr/local && \
+    ./b2 -j4 install && \
+    ldconfig && \
+    rm -rf /tmp/boost_1_80_0*
 
 # Ubuntu 22.04-compatible Vitis AI 3.0+ arm64 runtime libraries (libxir, libvart, target-factory, unilog).
 # Place Vitis AI 3.0+ Jammy arm64 .deb packages in ros2_ws/docker/vitis_ai_debs/ if building offline,
