@@ -1,6 +1,7 @@
 """Sub-system 5: Communication & Telemetry Bridge (KV260)."""
 
 import asyncio
+import base64
 import hashlib
 import json
 import os
@@ -18,10 +19,38 @@ from sensor_msgs.msg import Image
 
 from inspection_interfaces.msg import DefectAck, DefectRecord, LinkHealth
 
-try:
-    import websockets
-except ImportError:
-    websockets = None
+_WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+
+
+def _ws_pack_frame(opcode: int, data: bytes) -> bytes:
+    header = bytearray([0x80 | (opcode & 0x0F)])
+    n = len(data)
+    if n < 126:
+        header.append(n)
+    elif n < 65536:
+        header.append(126)
+        header.extend(struct.pack('>H', n))
+    else:
+        header.append(127)
+        header.extend(struct.pack('>Q', n))
+    return bytes(header) + data
+
+
+async def _ws_read_frame(reader: asyncio.StreamReader):
+    b1, b2 = await reader.readexactly(2)
+    opcode = b1 & 0x0F
+    masked = (b2 & 0x80) != 0
+    length = b2 & 0x7F
+    if length == 126:
+        (length,) = struct.unpack('>H', await reader.readexactly(2))
+    elif length == 127:
+        (length,) = struct.unpack('>Q', await reader.readexactly(8))
+    mask_key = await reader.readexactly(4) if masked else b''
+    payload = bytearray(await reader.readexactly(length))
+    if masked:
+        for i in range(length):
+            payload[i] ^= mask_key[i % 4]
+    return opcode, bytes(payload)
 
 
 def _encode_ws_frame(meta: dict, jpeg_bytes: bytes) -> bytes:
@@ -70,11 +99,8 @@ class TelemetryBridgeNode(Node):
         self.create_subscription(Image, image_topic, self._on_image, 1)
         self.create_timer(1.0, self._publish_health)
 
-        if websockets is None:
-            self.get_logger().error('python3-websockets not installed; WS server disabled')
-        else:
-            t = threading.Thread(target=self._run_ws_thread, daemon=True)
-            t.start()
+        t = threading.Thread(target=self._run_ws_thread, daemon=True)
+        t.start()
 
         self.get_logger().info(
             f'TelemetryBridge ready: WS ws://{self._ws_host}:{self._ws_port}/ws, '
@@ -139,40 +165,79 @@ class TelemetryBridgeNode(Node):
                 pass
 
     async def _broadcast_ws(self, payload: bytes) -> None:
+        frame = _ws_pack_frame(0x2, payload)
         with self._ws_clients_lock:
             targets = list(self._ws_clients)
-        for ws in targets:
+        for writer in targets:
             try:
-                await ws.send(payload)
+                writer.write(frame)
+                await writer.drain()
             except Exception:
                 pass
 
-    async def _ws_handler(self, websocket, _path=None) -> None:
+    async def _ws_handler(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            req = await reader.readuntil(b'\r\n\r\n')
+        except Exception:
+            writer.close()
+            return
+        key = ''
+        for line in req.decode('latin-1').split('\r\n'):
+            if line.lower().startswith('sec-websocket-key:'):
+                key = line.split(':', 1)[1].strip()
+                break
+        if not key:
+            writer.write(b'HTTP/1.1 400 Bad Request\r\n\r\n')
+            await writer.drain()
+            writer.close()
+            return
+        accept = base64.b64encode(hashlib.sha1((key + _WS_GUID).encode()).digest()).decode()
+        resp = (
+            'HTTP/1.1 101 Switching Protocols\r\n'
+            'Upgrade: websocket\r\n'
+            'Connection: Upgrade\r\n'
+            f'Sec-WebSocket-Accept: {accept}\r\n\r\n'
+        )
+        writer.write(resp.encode('latin-1'))
+        await writer.drain()
+
         with self._ws_clients_lock:
-            self._ws_clients.add(websocket)
+            self._ws_clients.add(writer)
         self.get_logger().info('Ground Station WebSocket connected')
         try:
-            async for raw in websocket:
-                try:
-                    data = json.loads(raw)
-                    ack = DefectAck()
-                    ack.header.stamp = self.get_clock().now().to_msg()
-                    ack.defect_id = str(data.get('defect_id', ''))
-                    ack.sha256 = str(data.get('sha256', ''))
-                    ack.accepted = bool(data.get('accepted', True))
-                    self._ack_pub.publish(ack)
-                except Exception as exc:
-                    self.get_logger().warn(f'Invalid ACK from GS: {exc}')
+            while True:
+                opcode, payload = await _ws_read_frame(reader)
+                if opcode == 0x8:  # close
+                    break
+                if opcode == 0x9:  # ping -> pong
+                    writer.write(_ws_pack_frame(0xA, payload))
+                    await writer.drain()
+                    continue
+                if opcode in (0x1, 0x2):
+                    try:
+                        data = json.loads(payload.decode('utf-8'))
+                        ack = DefectAck()
+                        ack.header.stamp = self.get_clock().now().to_msg()
+                        ack.defect_id = str(data.get('defect_id', ''))
+                        ack.sha256 = str(data.get('sha256', ''))
+                        ack.accepted = bool(data.get('accepted', True))
+                        self._ack_pub.publish(ack)
+                    except Exception as exc:
+                        self.get_logger().warn(f'Invalid ACK from GS: {exc}')
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
         finally:
             with self._ws_clients_lock:
-                self._ws_clients.discard(websocket)
+                self._ws_clients.discard(writer)
+            writer.close()
             self.get_logger().info('Ground Station WebSocket disconnected')
 
     def _run_ws_thread(self) -> None:
         async def runner() -> None:
             self._loop = asyncio.get_running_loop()
-            async with websockets.serve(self._ws_handler, self._ws_host, self._ws_port):
-                await asyncio.Future()
+            server = await asyncio.start_server(self._ws_handler, self._ws_host, self._ws_port)
+            async with server:
+                await server.serve_forever()
 
         asyncio.run(runner())
 
