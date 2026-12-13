@@ -16,11 +16,11 @@ This workspace implements Subsystem 3 (`defect_perception_node`), Subsystem 4 (`
 On a freshly flashed **Ubuntu 22.04 LTS for Kria KV260** SD card, keep the host minimal (no ROS 2 or Vitis AI needed on the host itself):
 
 ```bash
-# 1. Update apt and install Kria hardware config + Docker
+# 1. Update apt and install Kria hardware config + DPU firmware + Docker
 sudo apt update && sudo apt upgrade -y
 sudo snap install xlnx-config --classic --channel=2.x
 sudo xlnx-config.sysinit
-sudo apt install -y docker.io git
+sudo apt install -y docker.io git xlnx-firmware-kv260-smartcam xlnx-firmware-kv260-benchmark-b4096
 
 # 2. Allow your user to run Docker without sudo (log out and back in after)
 sudo usermod -aG docker $USER
