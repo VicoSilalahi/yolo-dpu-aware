@@ -12,6 +12,9 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/DefectMetric.msg"
   "msg/DefectArray.msg"
   "msg/DefectRecord.msg"
+  "msg/LinkHealth.msg"
+  "msg/DefectAck.msg"
+  "msg/ProximityAlert.msg"
   DEPENDENCIES std_msgs sensor_msgs geometry_msgs
 )
 
