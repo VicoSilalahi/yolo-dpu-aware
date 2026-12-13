@@ -98,6 +98,39 @@ python3 ground_station/visualizer.py --host <KV260_TAILSCALE_IP>
 ```
 *(Snapshots are saved to `ground_station/received_defects/`. Use `--headless` if no X11/GUI display is available.)*
 
+### Optional: Terminal 4 (KV260 — Stream `test_concrete_pan.mp4` at 30 FPS)
+```bash
+docker exec -it $(docker ps -q --filter ancestor=kv260-ros2:humble | head -n1) bash -c "
+source /opt/ros/humble/setup.bash && source /workspace/ros2_ws/install/setup.bash
+python3 - << 'PY'
+import array, time, cv2, rclpy
+from sensor_msgs.msg import Image, CameraInfo
+from inspection_interfaces.msg import FacadeGeometry
+from rclpy.qos import qos_profile_sensor_data
+rclpy.init()
+n = rclpy.create_node('pan_streamer')
+p_img = n.create_publisher(Image, '/camera/color/image_raw', qos_profile_sensor_data)
+p_geom = n.create_publisher(FacadeGeometry, '/facade/geometry', 10)
+p_info = n.create_publisher(CameraInfo, '/camera/color/camera_info', 10)
+g = FacadeGeometry(); g.is_valid = True; g.distance_m = 1.5; g.gsd_mm_per_px = 1.0; g.tilt_angle_rad = 0.0
+ci = CameraInfo(); ci.k = [600.0,0.0,320.0, 0.0,600.0,240.0, 0.0,0.0,1.0]
+cap = cv2.VideoCapture('/workspace/test_image/test_concrete_pan.mp4')
+msg = Image(); msg.height, msg.width = 480, 640; msg.encoding = 'bgr8'; msg.step = 640*3; msg.header.frame_id = 'camera_color_optical_frame'
+while rclpy.ok():
+    ok, bgr = cap.read()
+    if not ok:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        continue
+    bgr = cv2.resize(bgr, (640, 480))
+    arr = array.array('B'); arr.frombytes(bgr.tobytes())
+    msg._data = arr; msg.header.stamp = n.get_clock().now().to_msg()
+    p_geom.publish(g); p_info.publish(ci); p_img.publish(msg)
+    time.sleep(0.033)
+rclpy.shutdown()
+PY
+"
+```
+
 ---
 
 ## 5. Troubleshooting
