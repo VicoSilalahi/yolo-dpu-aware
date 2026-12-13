@@ -45,5 +45,11 @@ RUN if ls /tmp/vitis_ai_debs/*.deb >/dev/null 2>&1; then \
       rm -rf /var/lib/apt/lists/*; \
     fi && rm -rf /tmp/vitis_ai_debs
 
+# XRT 2.13.0 -> Vitis AI 3.5 compatibility shim (provides xclIPSetReadRange)
+RUN echo 'int xclIPSetReadRange(void* h, unsigned int a, unsigned int b, unsigned int c) { (void)h; (void)a; (void)b; (void)c; return 0; }' > /tmp/xrt_shim.c && \
+    gcc -shared -fPIC /tmp/xrt_shim.c -o /usr/local/lib/libxrt_shim.so && \
+    rm -f /tmp/xrt_shim.c
+ENV LD_PRELOAD=/usr/local/lib/libxrt_shim.so
+
 WORKDIR /workspace/ros2_ws
 CMD ["bash", "-c", "source /opt/ros/humble/setup.bash && exec bash"]
