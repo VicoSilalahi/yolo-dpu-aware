@@ -23,6 +23,12 @@ flowchart LR
     SUB5 <-->|"WS Binary/JSON + stamp_ns"| GS
 ```
 
+**Step-by-Step Data Flow:**
+1. **Camera / Streamer** publishes `640×480` BGR frames (`/camera/color/image_raw` with `SensorDataQoS`), `/facade/geometry`, and `/camera/color/camera_info`.
+2. **Sub-system 3 (`defect_perception_node`)** runs YOLOv8-seg on the DPU (up to `max_fps=10.0`) and publishes physical metrics (`length_cm`, `area_cm2`, `bbox_xyxy`, `centroid_px`) on `/inspection/defects`.
+3. **Sub-system 4 (`defect_fusion_storage_node`)** projects each detection into 3D `building_frame` via TF2, deduplicates within `0.30 m`, saves SQLite3 + JPEG evidence, and publishes `/inspection/records`.
+4. **Sub-system 5 (`comm_telemetry_node`)** streams `480×360` preview frames, `/inspection/defects` overlays, and `/inspection/records` snapshots over WebSocket (`:8765`) to the **PC Ground Station (`visualizer.py`)**.
+
 **Design Trade-offs:**
 - **Onboard vs. Ground Station:** Raw `640×480` inference and SQLite/JPEG evidence stay onboard the KV260 so no data is lost during wireless outages; only compressed `480×360` preview frames and lightweight `DefectArray`/`DefectRecord` payloads cross the network.
 
@@ -42,6 +48,14 @@ flowchart TD
     MQ --> PUB["Publish /inspection/defects<br/>(DefectArray)"]
 ```
 
+**Step-by-Step Pipeline:**
+1. **`max_fps` Gate:** Drops incoming 30 Hz frames if `< 100 ms` has elapsed since the last inference (`max_fps=10.0`).
+2. **Letterbox + `BGR→RGB`:** Resizes `640×480` to `640×640` with grey `114` padding.
+3. **256-Entry LUT Quantization:** Maps `uint8` RGB `[0..255]` to `int8` `[-128..127]` via `in_lut_[]` (zero per-pixel float math).
+4. **VART `execute_async()`:** Runs DPU inference using pre-allocated `TensorBuffer`s (`~43 ms` on `B4096`).
+5. **`seg_decoder`:** Decodes DFL boxes, runs `cv::dnn::NMSBoxes`, and reconstructs binary masks only inside each surviving bbox in `160×160` proto space.
+6. **`MetricQuantifier`:** Crops the mask to the bbox ROI, runs `cv::findNonZero` + `cv::minAreaRect`, and converts pixels to `cm`/`cm²` using `gsd_mm_per_px`.
+
 **Design Trade-offs & Explanation:**
 - **Why `max_fps=10.0` + `cv::setNumThreads(1)`:** The KV260 shares 4 ARM Cortex-A53 cores with OpenVINS (30 Hz stereo + 200 Hz IMU). Capping YOLO at 10 Hz and restricting OpenCV to 1 thread prevents thread-pool contention and leaves CPU headroom for VIO.
 - **Why `Release` (`-O3`), 256-entry LUT, and bbox-only mask decode:** Eliminates per-frame `TensorBuffer` allocations, `1.23M` float `lrint` calls, and full `160×160×32` proto matmuls—cutting total frame time from `186.7 ms` (`5.6 FPS`) down to `73–83 ms` (`13.3 FPS`).
@@ -59,6 +73,12 @@ flowchart TD
     DEDUP -->|"New or Updated"| SQL["SqliteStore (WAL)<br/>+ Save JPEG Snapshot"]
     SQL --> REC["Publish /inspection/records<br/>(DefectRecord)"]
 ```
+
+**Step-by-Step Pipeline:**
+1. **`RecordBinder`:** Subscribes to `/inspection/defects` and back-projects each 2D `(cx, cy)` centroid using `CameraInfo` (`fx, fy, cx, cy`) and `FacadeGeometry.distance_m` into `camera_color_optical_frame`.
+2. **TF2 Transform:** Transforms the 3D point from `camera_color_optical_frame` into `building_frame` (ENU, meters).
+3. **`SpatialDeduplicator`:** Checks if an existing defect of the same class lies within `r ≤ 0.30 m`; if so, merges/updates it, otherwise assigns a new `UUIDv4`.
+4. **`SqliteStore`:** Writes the metadata row to SQLite3 (WAL mode), saves the annotated JPEG snapshot to disk, and publishes `/inspection/records`.
 
 **Design Trade-offs & Explanation:**
 - **Why 3D deduplication in `building_frame`:** Prevents saving duplicate snapshots of the same crack/spalling across consecutive frames as the UAV hovers or pans slowly.
@@ -87,6 +107,12 @@ sequenceDiagram
     GS->>COMM: WS JSON ACK {"defect_id","sha256","accepted":true}
     COMM->>STOR: /telemetry/defect_ack (DefectAck)
 ```
+
+**Step-by-Step Sequence:**
+1. **Preview Stream:** `telemetry_bridge_node` receives `/camera/color/image_raw` (`SensorDataQoS`), resizes to `480×360` JPEG (quality `60`), and sends `[4B 0][8B stamp_ns][JPEG]` over WebSocket.
+2. **Live Detections:** When `defect_perception_node` finishes inference, `telemetry_bridge_node` sends `{"type":"defects","stamp_ns":...,"defects":[...]}` over WebSocket.
+3. **Ground Station Sync:** `visualizer.py` matches `stamp_ns` (or falls back to `latest_defects` on intermediate frames) and draws bounding boxes + `L=...cm` labels.
+4. **Reliable Record & ACK:** `defect_fusion_storage_node` publishes `/inspection/records` → `telemetry_bridge_node` sends `[4B len][JSON][JPEG]` → `visualizer.py` saves the snapshot and replies with a JSON ACK → `telemetry_bridge_node` publishes `/telemetry/defect_ack`.
 
 **Design Trade-offs & Explanation:**
 - **Why built-in `asyncio` RFC 6455 WebSocket:** Zero external `python3-websockets` dependency on KV260 and no version mismatch with newer clients on the PC.
