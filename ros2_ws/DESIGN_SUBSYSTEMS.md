@@ -43,16 +43,16 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    S(["Start: on_image(msg)"]) --> G{"Elapsed >=<br/>1000 / max_fps?"}
-    G -->|"No"| E1(["Return (Drop)"])
-    G -->|"Yes"| V{"Valid & fresh<br/>/facade/geometry?"}
-    V -->|"No"| E2(["Return (Drop)"])
-    V -->|"Yes"| PRE["Letterbox 640x640<br/>+ BGR->RGB + 256-LUT"]
-    PRE --> DPU["VART execute_async()<br/>DPUCZDX8G (~43 ms)"]
-    DPU --> DEC["seg_decoder +<br/>MetricQuantifier"]
-    DEC --> DET{"Detections<br/>empty?"}
-    DET -->|"Yes"| E3(["Return"])
-    DET -->|"No"| PUB[/"Publish /inspection/defects<br/>(DefectArray)"/]
+    S(["Start: New Camera Frame"]) --> G{"Time Since Last<br/>Inference >= 100 ms?"}
+    G -->|"No"| E1(["Drop Frame"])
+    G -->|"Yes"| V{"Valid Facade<br/>Geometry Available?"}
+    V -->|"No"| E2(["Drop Frame"])
+    V -->|"Yes"| PRE["Letterbox 640x640<br/>+ RGB + 256-LUT"]
+    PRE --> DPU["Run DPU Inference<br/>(DPUCZDX8G ~43 ms)"]
+    DPU --> DEC["Decode Masks &<br/>Quantify Metrics"]
+    DEC --> DET{"Any Defects<br/>Detected?"}
+    DET -->|"Yes"| PUB[/"Publish DefectArray<br/>(/inspection/defects)"/]
+    DET -->|"No"| E3(["End"])
     PUB --> E4(["End"])
 ```
 
@@ -66,12 +66,12 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    S(["Start: on_defects(msg)"]) --> TF{"TF2 Lookup<br/>building_frame?"}
-    TF -->|"Fail"| E1(["Return (Warn)"])
-    TF -->|"OK"| PROJ["RecordBinder:<br/>Back-project (cx, cy) +<br/>distance_m -> 3D (x,y,z)"]
-    PROJ --> DEDUP["SpatialDeduplicator:<br/>3D Radius <= 0.30 m"]
-    DEDUP --> SQL[/"SqliteStore (WAL) +<br/>Save JPEG Snapshot"/]
-    SQL --> PUB[/"Publish /inspection/records<br/>(DefectRecord)"/]
+    S(["Start: New DefectArray"]) --> TF{"TF2 Transform to<br/>Building Frame Ready?"}
+    TF -->|"No"| E1(["Skip Frame"])
+    TF -->|"Yes"| PROJ["Back-project 2D Centroid<br/>+ Depth to 3D (x, y, z)"]
+    PROJ --> DEDUP["3D Spatial Deduplication<br/>(Radius <= 0.30 m)"]
+    DEDUP --> SQL[/"Save to SQLite (WAL)<br/>+ JPEG Snapshot"/]
+    SQL --> PUB[/"Publish DefectRecord<br/>(/inspection/records)"/]
     PUB --> E2(["End"])
 ```
 
@@ -107,29 +107,29 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-    S(["Start: decode_segmentation()"]) --> STR["Loop 3 Strides (8, 16, 32)<br/>& Grid Cells (y, x)"]
-    STR --> CONF{"max(sigmoid(cls))<br/>>= conf_thresh?"}
+    S(["Start: Decode DPU Outputs"]) --> STR["Scan 3 Feature Strides<br/>(8, 16, 32)"]
+    STR --> CONF{"Class Confidence<br/>>= Threshold?"}
     CONF -->|"No"| STR
-    CONF -->|"Yes"| DFL["Decode 4-sided DFL<br/>(16-bin Softmax) +<br/>Un-letterbox"]
-    DFL --> NMS["cv::dnn::NMSBoxes<br/>(iou_thresh = 0.45)"]
+    CONF -->|"Yes"| DFL["Decode DFL Boxes<br/>+ Un-letterbox"]
+    DFL --> NMS["Run NMS<br/>(Suppress Overlaps)"]
     NMS --> LOOP["For Each Surviving Box"]
-    LOOP --> PROTO["Dequantize & Dot-Product<br/>32 Proto Coeffs<br/>(Bbox ROI Only in 160x160)"]
-    PROTO --> RSZ["Resize ROI -> Bbox Size<br/>& Threshold (> 0.0)"]
-    RSZ --> ROI["MetricQuantifier:<br/>Crop Mask to Bbox ROI"]
-    ROI --> FNZ["cv::findNonZero() +<br/>cv::minAreaRect()"]
-    FNZ --> CONV["Compute length_cm,<br/>area_cm2, centroid_px<br/>using gsd_mm_per_px"]
-    CONV --> E(["Return Detections + Metrics"])
+    LOOP --> PROTO["Reconstruct Mask in<br/>Bbox ROI (160x160 Proto)"]
+    PROTO --> RSZ["Resize to Bbox &<br/>Threshold (> 0.0)"]
+    RSZ --> ROI["Crop Mask to Bbox ROI"]
+    ROI --> FNZ["Find Mask Pixels &<br/>Minimum-Area Rect"]
+    FNZ --> CONV["Compute Length (cm),<br/>Area (cm2) & Centroid"]
+    CONV --> E(["Return Detections & Metrics"])
 ```
 
 ### 3.2 `SpatialDeduplicator` & `SqliteStore` (Inside Sub-system 4)
 
 ```mermaid
 flowchart TD
-    S(["Start: deduplicate(pt_3d, class_id)"]) --> SCAN["Scan Active Defects<br/>in Memory / SQLite"]
-    SCAN --> MATCH{"Same class_id AND<br/>||p - pt_3d|| <= 0.30 m?"}
-    MATCH -->|"Yes"| MERGE["Merge: Update EMA Position,<br/>Max Metrics, is_update=true,<br/>Keep Existing UUIDv4"]
-    MATCH -->|"No"| NEW["Assign New UUIDv4,<br/>is_update=false"]
-    MERGE --> DB[/"SQLite3 WAL UPSERT +<br/>Write Annotated JPEG"/]
+    S(["Start: Deduplicate 3D Defect"]) --> SCAN["Compare Against<br/>Active 3D Defects"]
+    SCAN --> MATCH{"Same Class AND<br/>Distance <= 0.30 m?"}
+    MATCH -->|"Yes"| MERGE["Merge: Update Position<br/>& Max Metrics<br/>(Keep Existing UUID)"]
+    MATCH -->|"No"| NEW["Create New Defect<br/>(Assign New UUID)"]
+    MERGE --> DB[/"Upsert SQLite (WAL)<br/>+ Write JPEG"/]
     NEW --> DB
     DB --> E(["Return DefectRecord"])
 ```
