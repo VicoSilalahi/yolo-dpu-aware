@@ -19,13 +19,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ros-humble-tf2-geometry-msgs \
     && rm -rf /var/lib/apt/lists/*
 
-# Build glog 0.6.0 (required by Vitis AI 3.5 libvart-xrt-device-handle.so.3)
+# Build glog 0.5.0 (provides libglog.so.0 + ErrnoLogMessage for Vitis AI 3.5)
 RUN cd /tmp && \
-    wget -q https://github.com/google/glog/archive/refs/tags/v0.6.0.tar.gz && \
-    tar -xzf v0.6.0.tar.gz && cd glog-0.6.0 && \
+    wget -q https://github.com/google/glog/archive/refs/tags/v0.5.0.tar.gz && \
+    tar -xzf v0.5.0.tar.gz && cd glog-0.5.0 && \
     cmake -B build -DBUILD_SHARED_LIBS=ON -DWITH_GFLAGS=OFF -DBUILD_TESTING=OFF && \
     cmake --build build -j4 && cmake --install build && \
-    ldconfig && rm -rf /tmp/v0.6.0.tar.gz /tmp/glog-0.6.0
+    ldconfig && rm -rf /tmp/v0.5.0.tar.gz /tmp/glog-0.5.0
 
 # Build Boost 1.80.0 filesystem (required by Vitis AI 3.5 libunilog.so.3 on Jammy)
 COPY boost_1_80_0.tar.gz /tmp/boost_1_80_0.tar.gz
