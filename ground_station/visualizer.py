@@ -9,6 +9,7 @@ import os
 import socket
 import struct
 import threading
+import time
 
 import cv2
 import numpy as np
@@ -43,6 +44,7 @@ def _ws_render_loop(
     frame_lock: threading.Lock,
     frame_evt: threading.Event,
     latest_frame: list,
+    stats: dict,
     stop_evt: threading.Event,
     headless: bool,
 ) -> None:
@@ -69,7 +71,22 @@ def _ws_render_loop(
                     cv2.rectangle(img, p1, p2, (0, 0, 255), 2)
                     lbl = f"{d.get('class_name')} {d.get('confidence', 0):.2f} L={d.get('length_cm', 0):.1f}cm"
                     cv2.putText(img, lbl, (p1[0], max(15, p1[1] - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1)
-                cv2.putText(img, f'Defects: {len(dets)}', (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
+
+                # Telemetry & Freeze-Diagnostics HUD
+                now = time.monotonic()
+                v_fps = stats.get('video_fps', 0.0)
+                i_fps = stats.get('infer_fps', 0.0)
+                mbps = stats.get('mbps', 0.0)
+                gap_ms = stats.get('last_gap_ms', 0.0)
+                jitter_ms = stats.get('jitter_ms', 0.0)
+                net_freeze = (now - stats.get('last_net_freeze_t', 0.0)) < 2.0
+
+                cv2.rectangle(img, (4, 4), (476, 56), (0, 0, 0), -1)
+                hud1 = f'VID:{v_fps:4.1f}fps  INF:{i_fps:4.1f}fps  BW:{mbps:4.2f}Mbps  Def:{len(dets)}'
+                hud2 = f'GAP:{gap_ms:4.0f}ms  JIT:{jitter_ms:3.0f}ms  ' + ('[FREEZE: NET/TX]' if net_freeze else '[LINK: OK]')
+                cv2.putText(img, hud1, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 0), 1)
+                cv2.putText(img, hud2, (10, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 0, 255) if net_freeze else (200, 200, 200), 1)
+
                 cv2.imshow('KV260 Live Preview (WS)', img)
                 if cv2.waitKey(1) & 0xFF == ord('q'):
                     stop_evt.set()
@@ -89,9 +106,24 @@ async def _ws_client(host: str, port: int, out_dir: str, stop_evt: threading.Eve
     frame_lock = threading.Lock()
     frame_evt = threading.Event()
     latest_frame: list = [None]
+    stats = {
+        'video_fps': 0.0,
+        'infer_fps': 0.0,
+        'mbps': 0.0,
+        'last_gap_ms': 0.0,
+        'jitter_ms': 0.0,
+        'last_net_freeze_t': 0.0,
+    }
+    win_t0 = time.monotonic()
+    win_frames = 0
+    win_infers = 0
+    win_bytes = 0
+    prev_frame_t = 0.0
+    ema_gap_ms = 66.0
+
     render_t = threading.Thread(
         target=_ws_render_loop,
-        args=(frame_lock, frame_evt, latest_frame, stop_evt, headless),
+        args=(frame_lock, frame_evt, latest_frame, stats, stop_evt, headless),
         daemon=True,
     )
     render_t.start()
@@ -109,10 +141,22 @@ async def _ws_client(host: str, port: int, out_dir: str, stop_evt: threading.Eve
                 raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
             except asyncio.TimeoutError:
                 continue
+            now = time.monotonic()
+            win_bytes += len(raw) if isinstance(raw, (bytes, bytearray)) else len(raw.encode('utf-8'))
+            if now - win_t0 >= 1.0:
+                dt = now - win_t0
+                stats['video_fps'] = win_frames / dt
+                stats['infer_fps'] = win_infers / dt
+                stats['mbps'] = (win_bytes * 8.0) / (dt * 1e6)
+                win_t0 = now
+                win_frames = 0
+                win_infers = 0
+                win_bytes = 0
             if isinstance(raw, str):
                 try:
                     msg = json.loads(raw)
                     if msg.get('type') == 'defects':
+                        win_infers += 1
                         sn = int(msg.get('stamp_ns', 0))
                         dets = msg.get('defects', [])
                         latest_defects = dets
@@ -126,6 +170,15 @@ async def _ws_client(host: str, port: int, out_dir: str, stop_evt: threading.Eve
                 continue
             (json_len,) = struct.unpack('>I', raw[:4])
             if json_len == 0 and len(raw) >= 12:
+                win_frames += 1
+                if prev_frame_t > 0.0:
+                    gap_ms = (now - prev_frame_t) * 1000.0
+                    ema_gap_ms = 0.85 * ema_gap_ms + 0.15 * gap_ms
+                    stats['last_gap_ms'] = gap_ms
+                    stats['jitter_ms'] = abs(gap_ms - ema_gap_ms)
+                    if gap_ms > max(180.0, ema_gap_ms * 2.5):
+                        stats['last_net_freeze_t'] = now
+                prev_frame_t = now
                 (sn,) = struct.unpack('>Q', raw[4:12])
                 dets = defects_by_stamp.get(sn, latest_defects)
                 with frame_lock:

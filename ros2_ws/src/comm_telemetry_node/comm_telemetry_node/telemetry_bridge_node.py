@@ -148,11 +148,14 @@ class TelemetryBridgeNode(Node):
             'stamp_nanosec': int(msg.header.stamp.nanosec),
         }
         payload = _encode_ws_frame(meta, jpeg_bytes)
-        if self._loop is not None:
-            asyncio.run_coroutine_threadsafe(self._broadcast_ws(payload), self._loop)
+        if self._loop is not None and not self._loop.is_closed():
+            try:
+                asyncio.run_coroutine_threadsafe(self._broadcast_ws(payload), self._loop)
+            except RuntimeError:
+                pass
 
     def _on_defects(self, msg: DefectArray) -> None:
-        if self._loop is None:
+        if self._loop is None or self._loop.is_closed():
             return
         items = [
             {
@@ -166,7 +169,10 @@ class TelemetryBridgeNode(Node):
         ]
         stamp_ns = int(msg.header.stamp.sec) * 1_000_000_000 + int(msg.header.stamp.nanosec)
         txt = json.dumps({'type': 'defects', 'stamp_ns': stamp_ns, 'defects': items}).encode('utf-8')
-        asyncio.run_coroutine_threadsafe(self._broadcast_ws(txt, opcode=0x1), self._loop)
+        try:
+            asyncio.run_coroutine_threadsafe(self._broadcast_ws(txt, opcode=0x1), self._loop)
+        except RuntimeError:
+            pass
 
     def _on_image(self, msg: Image) -> None:
         if self._link_state >= LinkHealth.DEGRADED:
@@ -213,7 +219,7 @@ class TelemetryBridgeNode(Node):
                         self._udp_sock.sendto(jpeg_bytes, (self._gs_ip, self._udp_port))
                     except OSError:
                         pass
-                if self._loop is not None:
+                if self._loop is not None and not self._loop.is_closed():
                     ws_preview = struct.pack('>IQ', 0, stamp_ns) + jpeg_bytes
                     schedule = False
                     with self._ws_preview_lock:

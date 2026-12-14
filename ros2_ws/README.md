@@ -70,7 +70,28 @@ colcon build --cmake-args -DENABLE_DPU=ON
 
 ---
 
-## 4. Running End-to-End (KV260 ↔ PC over Tailscale)
+## 4. Running End-to-End (KV260 ↔ PC)
+
+### Quick Start (Single `tmux` Script Inside Container)
+After starting the container (`./ros2_ws/docker/bringup_ros2.sh b4096` or `b3136`), launch all 4 nodes (`perception`, `realsense`, `geometry`, `telemetry`) in one command:
+```bash
+cd /workspace/ros2_ws
+./scripts/run_inspection_tmux.sh --dpu b4096 --gs-ip 192.168.50.2 --fps 15
+```
+- **Arguments:**
+  - `--dpu <b4096|b3136>` — DPU architecture matching the loaded `xmutil` overlay (default: `$DPU_ARCH` or `b4096`)
+  - `--gs-ip <ip>` — Ground Station IP for optional UDP preview (default: `192.168.50.2`; WebSocket `:8765` binds to `0.0.0.0`)
+  - `--fps <15|30>` — RealSense D455 color/depth profile FPS (default: `15`)
+- **Controls:** `Ctrl+b` then `0`–`3` (switch windows), `Ctrl+b` then `d` (detach), `tmux attach -t kv260` (reattach), `tmux kill-session -t kv260` (stop all).
+
+On your PC:
+```bash
+python3 ground_station/visualizer.py --host <KV260_IP>
+```
+
+---
+
+### Manual Multi-Terminal Setup (Alternative)
 
 ### Terminal 1 (KV260 — Docker + Perception & Storage)
 ```bash
