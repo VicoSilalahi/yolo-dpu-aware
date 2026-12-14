@@ -107,18 +107,27 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-    S(["Start: Decode DPU Outputs"]) --> STR["Scan 3 Feature Strides<br/>(8, 16, 32)"]
-    STR --> CONF{"Class Confidence<br/>>= Threshold?"}
-    CONF -->|"No"| STR
-    CONF -->|"Yes"| DFL["Decode DFL Boxes<br/>+ Un-letterbox"]
-    DFL --> NMS["Run NMS<br/>(Suppress Overlaps)"]
-    NMS --> LOOP["For Each Surviving Box"]
-    LOOP --> PROTO["Reconstruct Mask in<br/>Bbox ROI (160x160 Proto)"]
-    PROTO --> RSZ["Resize to Bbox &<br/>Threshold (> 0.0)"]
-    RSZ --> ROI["Crop Mask to Bbox ROI"]
-    ROI --> FNZ["Find Mask Pixels &<br/>Minimum-Area Rect"]
-    FNZ --> CONV["Compute Length (cm),<br/>Area (cm2) & Centroid"]
-    CONV --> E(["Return Detections & Metrics"])
+    S(["Start: DPU Outputs +<br/>Frame & Facade Geometry"]) --> SCAN
+
+    subgraph DEC["seg_decoder"]
+        direction TB
+        SCAN["Scan 3 Feature Scales (Strides 8, 16, 32):<br/>Filter by Confidence & Decode Boxes"] --> NMS["Suppress Overlapping Boxes<br/>(Non-Maximum Suppression)"]
+        NMS --> DET{"Any Surviving<br/>Detections?"}
+        DET -->|"Yes"| MASK["Reconstruct Binary Mask Inside Each<br/>Detection's Box (160x160 Prototype)"]
+    end
+
+    DET -->|"No"| E0(["End: No Defects"])
+    MASK --> CROP
+
+    subgraph QUANT["MetricQuantifier"]
+        direction TB
+        CROP["For Each Detection: Crop Mask to Box<br/>& Find Foreground Pixels"] --> PX{"Foreground<br/>Pixels Found?"}
+        PX -->|"No"| FB["Fallback: Use Box Center<br/>(Area = 0, Length = 0)"]
+        PX -->|"Yes"| METRICS["Compute Centroid, Area (cm2), Length (cm)<br/>& Angle (Rotated Rect, GSD + Tilt)"]
+    end
+
+    FB --> E(["End: Return Detections & Metrics"])
+    METRICS --> E
 ```
 
 ### 3.2 `SpatialDeduplicator` & `SqliteStore` (Inside Sub-system 4)

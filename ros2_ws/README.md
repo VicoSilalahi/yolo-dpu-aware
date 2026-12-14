@@ -84,19 +84,36 @@ source /opt/ros/humble/setup.bash && source install/setup.bash
 LD_PRELOAD=/usr/local/lib/libxrt_shim.so ros2 launch defect_perception_node inspection_pipeline.launch.py dpu_arch:=b4096 mock_geometry:=true
 ```
 
-### Terminal 2 (KV260 — Telemetry Bridge)
+### Terminal 2 (KV260 — RealSense D455 @ 15 Hz)
+```bash
+docker exec -it $(docker ps -q --filter ancestor=kv260-ros2:humble | head -n1) bash
+source /opt/ros/humble/setup.bash
+ros2 launch realsense2_camera rs_launch.py \
+  camera_namespace:=/ camera_name:=camera \
+  rgb_camera.color_profile:=640x480x15 \
+  depth_module.depth_profile:=640x480x15
+```
+
+### Terminal 3 (KV260 — Mock `/facade/geometry` until Sub-system 2 is connected)
 ```bash
 docker exec -it $(docker ps -q --filter ancestor=kv260-ros2:humble | head -n1) bash
 source /opt/ros/humble/setup.bash && source /workspace/ros2_ws/install/setup.bash
-ros2 run comm_telemetry_node telemetry_bridge_node
-# Optional smooth 30 FPS preview (while YOLO stays capped at max_fps=10.0):
-# ros2 run comm_telemetry_node telemetry_bridge_node --ros-args -p preview_fps:=30.0
+ros2 topic pub -r 10 /facade/geometry inspection_interfaces/msg/FacadeGeometry \
+  "{is_valid: true, distance_m: 1.5, gsd_mm_per_px: 1.0, tilt_angle_rad: 0.0}"
 ```
 
-### Terminal 3 (PC — Ground Station Visualizer)
+### Terminal 4 (KV260 — Telemetry Bridge)
+```bash
+docker exec -it $(docker ps -q --filter ancestor=kv260-ros2:humble | head -n1) bash
+source /opt/ros/humble/setup.bash && source /workspace/ros2_ws/install/setup.bash
+ros2 run comm_telemetry_node telemetry_bridge_node --ros-args -p preview_fps:=15.0
+# Default preview_fps is 30.0; use 15.0 on Wi-Fi to avoid USB3/Wi-Fi saturation.
+```
+
+### Terminal 5 (PC — Ground Station Visualizer)
 ```bash
 pip install websockets opencv-python
-python3 ground_station/visualizer.py --host <KV260_TAILSCALE_IP>
+python3 ground_station/visualizer.py --host <KV260_IP>
 ```
 *(Snapshots are saved to `ground_station/received_defects/`. Use `--headless` if no X11/GUI display is available.)*
 

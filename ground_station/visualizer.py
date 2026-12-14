@@ -39,16 +39,24 @@ def _udp_preview_loop(port: int, stop_evt: threading.Event, headless: bool) -> N
         cv2.destroyAllWindows()
 
 
-async def _ws_client(host: str, port: int, out_dir: str, stop_evt: threading.Event, headless: bool) -> None:
-    os.makedirs(out_dir, exist_ok=True)
-    uri = f'ws://{host}:{port}/ws'
-    print(f'[WS] Connecting to {uri} ...')
+def _ws_render_loop(
+    frame_lock: threading.Lock,
+    frame_evt: threading.Event,
+    latest_frame: list,
+    stop_evt: threading.Event,
+    headless: bool,
+) -> None:
     preview_frames = 0
-    latest_defects = []
-    defects_by_stamp: OrderedDict[int, list] = OrderedDict()
-
-    def _draw_frame(jpeg: bytes, dets: list) -> None:
-        nonlocal preview_frames
+    while not stop_evt.is_set():
+        if not frame_evt.wait(timeout=0.5):
+            continue
+        frame_evt.clear()
+        with frame_lock:
+            item = latest_frame[0]
+            latest_frame[0] = None
+        if item is None:
+            continue
+        jpeg, dets = item
         preview_frames += 1
         if not headless:
             img = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
@@ -67,8 +75,34 @@ async def _ws_client(host: str, port: int, out_dir: str, stop_evt: threading.Eve
                     stop_evt.set()
         elif preview_frames % 30 == 0:
             print(f'[WS-PREVIEW] Received {preview_frames} frames (defects={len(dets)})')
+    if not headless:
+        cv2.destroyAllWindows()
+
+
+async def _ws_client(host: str, port: int, out_dir: str, stop_evt: threading.Event, headless: bool) -> None:
+    os.makedirs(out_dir, exist_ok=True)
+    uri = f'ws://{host}:{port}/ws'
+    print(f'[WS] Connecting to {uri} ...')
+    latest_defects = []
+    defects_by_stamp: OrderedDict[int, list] = OrderedDict()
+
+    frame_lock = threading.Lock()
+    frame_evt = threading.Event()
+    latest_frame: list = [None]
+    render_t = threading.Thread(
+        target=_ws_render_loop,
+        args=(frame_lock, frame_evt, latest_frame, stop_evt, headless),
+        daemon=True,
+    )
+    render_t.start()
 
     async with websockets.connect(uri, max_size=4 * 1024 * 1024) as ws:
+        sock = ws.transport.get_extra_info('socket')
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
         print('[WS] Connected!')
         while not stop_evt.is_set():
             try:
@@ -94,7 +128,9 @@ async def _ws_client(host: str, port: int, out_dir: str, stop_evt: threading.Eve
             if json_len == 0 and len(raw) >= 12:
                 (sn,) = struct.unpack('>Q', raw[4:12])
                 dets = defects_by_stamp.get(sn, latest_defects)
-                _draw_frame(raw[12:], dets)
+                with frame_lock:
+                    latest_frame[0] = (raw[12:], dets)
+                frame_evt.set()
                 continue
             meta = json.loads(raw[4:4 + json_len].decode('utf-8'))
             jpeg = raw[4 + json_len:]

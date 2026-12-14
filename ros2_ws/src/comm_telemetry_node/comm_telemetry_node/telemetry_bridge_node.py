@@ -71,7 +71,7 @@ class TelemetryBridgeNode(Node):
         self.declare_parameter('ws_port', 8765)
         self.declare_parameter('gs_ip', '127.0.0.1')
         self.declare_parameter('udp_port', 5600)
-        self.declare_parameter('preview_fps', 10.0)
+        self.declare_parameter('preview_fps', 30.0)
 
         self._ws_host = self.get_parameter('ws_host').value
         self._ws_port = int(self.get_parameter('ws_port').value)
@@ -85,6 +85,12 @@ class TelemetryBridgeNode(Node):
         self._link_state = LinkHealth.OUTAGE
         self._last_preview_t = 0.0
         self._udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._latest_img_lock = threading.Lock()
+        self._latest_img_evt = threading.Event()
+        self._latest_img = None
+        self._ws_preview_lock = threading.Lock()
+        self._latest_ws_preview: bytes | None = None
+        self._ws_preview_pending = False
 
         latched_qos = QoSProfile(
             depth=1,
@@ -104,6 +110,8 @@ class TelemetryBridgeNode(Node):
 
         t = threading.Thread(target=self._run_ws_thread, daemon=True)
         t.start()
+        pt = threading.Thread(target=self._preview_worker_loop, daemon=True)
+        pt.start()
 
         self.get_logger().info(
             f'TelemetryBridge ready: WS ws://{self._ws_host}:{self._ws_port}/ws, '
@@ -168,27 +176,70 @@ class TelemetryBridgeNode(Node):
             return
         self._last_preview_t = now
 
-        arr = np.frombuffer(msg.data, dtype=np.uint8)
-        if msg.encoding in ('rgb8', 'bgr8'):
-            img = arr.reshape((msg.height, msg.width, 3))
-            if msg.encoding == 'rgb8':
-                img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
-        else:
+        if msg.encoding not in ('rgb8', 'bgr8'):
             return
+        raw = getattr(msg, '_data', None)
+        if raw is None:
+            raw = msg.data
+        arr = np.frombuffer(raw, dtype=np.uint8)
+        stamp_ns = int(msg.header.stamp.sec) * 1_000_000_000 + int(msg.header.stamp.nanosec)
+        with self._latest_img_lock:
+            self._latest_img = (arr, int(msg.height), int(msg.width), msg.encoding, stamp_ns)
+        self._latest_img_evt.set()
 
-        small = cv2.resize(img, (480, 360))
-        ok, enc = cv2.imencode('.jpg', small, [cv2.IMWRITE_JPEG_QUALITY, 60])
-        if ok:
-            jpeg_bytes = enc.tobytes()
-            if len(jpeg_bytes) < 60000:
-                try:
-                    self._udp_sock.sendto(jpeg_bytes, (self._gs_ip, self._udp_port))
-                except OSError:
-                    pass
-            if self._loop is not None:
-                stamp_ns = int(msg.header.stamp.sec) * 1_000_000_000 + int(msg.header.stamp.nanosec)
-                ws_preview = struct.pack('>IQ', 0, stamp_ns) + jpeg_bytes
-                asyncio.run_coroutine_threadsafe(self._broadcast_ws(ws_preview), self._loop)
+    def _preview_worker_loop(self) -> None:
+        while rclpy.ok():
+            try:
+                if not self._latest_img_evt.wait(timeout=0.5):
+                    continue
+                self._latest_img_evt.clear()
+                with self._latest_img_lock:
+                    item = self._latest_img
+                    self._latest_img = None
+                if item is None:
+                    continue
+                arr, h, w, encoding, stamp_ns = item
+                img = arr.reshape((h, w, 3))
+                if encoding == 'rgb8':
+                    img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+
+                small = cv2.resize(img, (480, 360))
+                ok, enc = cv2.imencode('.jpg', small, [cv2.IMWRITE_JPEG_QUALITY, 60])
+                if not ok:
+                    continue
+                jpeg_bytes = enc.tobytes()
+                if len(jpeg_bytes) < 60000:
+                    try:
+                        self._udp_sock.sendto(jpeg_bytes, (self._gs_ip, self._udp_port))
+                    except OSError:
+                        pass
+                if self._loop is not None:
+                    ws_preview = struct.pack('>IQ', 0, stamp_ns) + jpeg_bytes
+                    schedule = False
+                    with self._ws_preview_lock:
+                        self._latest_ws_preview = ws_preview
+                        if not self._ws_preview_pending:
+                            self._ws_preview_pending = True
+                            schedule = True
+                    if schedule:
+                        asyncio.run_coroutine_threadsafe(self._flush_ws_preview(), self._loop)
+            except Exception as exc:
+                self.get_logger().error(f'Preview worker error: {exc}')
+
+    async def _flush_ws_preview(self) -> None:
+        try:
+            while True:
+                with self._ws_preview_lock:
+                    payload = self._latest_ws_preview
+                    self._latest_ws_preview = None
+                    if payload is None:
+                        self._ws_preview_pending = False
+                        return
+                await self._broadcast_ws(payload)
+        except Exception as exc:
+            with self._ws_preview_lock:
+                self._ws_preview_pending = False
+            self.get_logger().error(f'WS preview flush error: {exc}')
 
     async def _broadcast_ws(self, payload: bytes, opcode: int = 0x2) -> None:
         frame = _ws_pack_frame(opcode, payload)
@@ -227,8 +278,16 @@ class TelemetryBridgeNode(Node):
         writer.write(resp.encode('latin-1'))
         await writer.drain()
 
+        sock = writer.get_extra_info('socket')
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
         with self._ws_clients_lock:
             self._ws_clients.add(writer)
+        self._link_state = LinkHealth.OPTIMAL
         self.get_logger().info('Ground Station WebSocket connected')
         try:
             while True:
