@@ -1,230 +1,390 @@
 #!/usr/bin/env python3
-"""PC Ground Station Visualizer (ICD-20 WebSocket + ICD-21 UDP MJPEG)."""
+"""KV260 Ground Station Visualizer (PySide6 + ICD-20 WebSocket)."""
 
 import argparse
-import asyncio
-from collections import OrderedDict
-import json
 import os
-import socket
-import struct
+import sys
 import threading
 import time
 
 import cv2
 import numpy as np
-import websockets
+
+from ws_client import GroundStationWSClient
 
 
-def _udp_preview_loop(port: int, stop_evt: threading.Event, headless: bool) -> None:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind(('0.0.0.0', port))
-    sock.settimeout(0.5)
-    frames = 0
-    while not stop_evt.is_set():
-        try:
-            data, _ = sock.recvfrom(65535)
-        except socket.timeout:
-            continue
-        frames += 1
-        if not headless:
-            img = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
-            if img is not None:
-                cv2.imshow('KV260 Live Preview (ICD-21)', img)
-                if cv2.waitKey(1) & 0xFF == ord('q'):
-                    stop_evt.set()
-        elif frames % 10 == 0:
-            print(f'[UDP] Received {frames} preview frames')
-    sock.close()
-    if not headless:
-        cv2.destroyAllWindows()
+def _run_headless(host: str, port: int, out_dir: str) -> None:
+    stop_evt = threading.Event()
+    frames = [0]
+
+    def on_status(s: str) -> None:
+        print(f'[WS] Status: {s}')
+
+    def on_frame(_jpeg: bytes, dets: list, stats: dict) -> None:
+        frames[0] += 1
+        if frames[0] % 30 == 0:
+            print(
+                f"[FRAME #{frames[0]}] VID={stats['video_fps']:.1f}fps "
+                f"INF={stats['infer_fps']:.1f}fps BW={stats['mbps']:.2f}Mbps "
+                f"GAP={stats['last_gap_ms']:.0f}ms JIT={stats['jitter_ms']:.0f}ms "
+                f"Defects={len(dets)}"
+            )
+
+    def on_telemetry(msg: dict) -> None:
+        d = msg.get('drone', {})
+        ins = msg.get('inspection', {})
+        print(
+            f"[TEL] Pos=({d.get('x', 0):.1f},{d.get('y', 0):.1f},{d.get('z', 0):.1f}) "
+            f"Bat={d.get('battery_pct', 0):.0f}%({d.get('battery_v', 0):.1f}V) "
+            f"Dist={ins.get('facade_dist_m', 0):.2f}m [{ins.get('proximity_alert', 'UNKNOWN')}]"
+        )
+
+    def on_record(meta: dict, snap: str) -> None:
+        print(
+            f"[DEFECT] {meta.get('class_name')} conf={meta.get('confidence', 0):.2f} "
+            f"len={meta.get('length_cm', 0):.1f}cm snap={os.path.basename(snap)}"
+        )
+
+    client = GroundStationWSClient(
+        host, port, out_dir,
+        on_status=on_status, on_frame=on_frame,
+        on_telemetry=on_telemetry, on_record=on_record,
+    )
+    client.start()
+    try:
+        while not stop_evt.is_set():
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        client.stop()
 
 
-def _ws_render_loop(
-    frame_lock: threading.Lock,
-    frame_evt: threading.Event,
-    latest_frame: list,
-    stats: dict,
-    stop_evt: threading.Event,
-    headless: bool,
-) -> None:
-    preview_frames = 0
-    while not stop_evt.is_set():
-        if not frame_evt.wait(timeout=0.5):
-            continue
-        frame_evt.clear()
-        with frame_lock:
-            item = latest_frame[0]
-            latest_frame[0] = None
-        if item is None:
-            continue
-        jpeg, dets = item
-        preview_frames += 1
-        if not headless:
+def _run_gui(host: str, port: int, out_dir: str) -> None:
+    from PySide6.QtCore import Qt, Signal, QObject
+    from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
+    from PySide6.QtWidgets import (
+        QApplication,
+        QCheckBox,
+        QFormLayout,
+        QGroupBox,
+        QHBoxLayout,
+        QHeaderView,
+        QLabel,
+        QLineEdit,
+        QMainWindow,
+        QProgressBar,
+        QPushButton,
+        QSpinBox,
+        QSplitter,
+        QTableWidget,
+        QTableWidgetItem,
+        QVBoxLayout,
+        QWidget,
+    )
+
+    class Signals(QObject):
+        status = Signal(str)
+        frame = Signal(bytes, list, dict)
+        telemetry = Signal(dict)
+        record = Signal(dict, str)
+
+    class FrameTimeSparkline(QWidget):
+        def __init__(self) -> None:
+            super().__init__()
+            self._gaps: list[float] = []
+            self.setMinimumHeight(64)
+
+        def set_gaps(self, gaps: list[float]) -> None:
+            self._gaps = list(gaps)
+            self.update()
+
+        def paintEvent(self, _event) -> None:
+            p = QPainter(self)
+            p.fillRect(self.rect(), QColor('#12161c'))
+            if len(self._gaps) < 2:
+                return
+            w, h = self.width(), self.height()
+            max_g = max(100.0, max(self._gaps))
+            p.setPen(QPen(QColor('#2c3440'), 1, Qt.DashLine))
+            y_33 = int(h - (33.3 / max_g) * (h - 8) - 4)
+            p.drawLine(0, y_33, w, y_33)
+            p.setPen(QPen(QColor('#38bdf8'), 2))
+            step = w / max(1, len(self._gaps) - 1)
+            for i in range(1, len(self._gaps)):
+                x1, x2 = int((i - 1) * step), int(i * step)
+                y1 = int(h - (self._gaps[i - 1] / max_g) * (h - 8) - 4)
+                y2 = int(h - (self._gaps[i] / max_g) * (h - 8) - 4)
+                p.drawLine(x1, y1, x2, y2)
+
+    class GroundStationWindow(QMainWindow):
+        def __init__(self) -> None:
+            super().__init__()
+            self.setWindowTitle('KV260 Drone Inspection Ground Station')
+            self.resize(1280, 820)
+            self._signals = Signals()
+            self._client: GroundStationWSClient | None = None
+            self._last_bgr: np.ndarray | None = None
+
+            self._signals.status.connect(self._on_status)
+            self._signals.frame.connect(self._on_frame)
+            self._signals.telemetry.connect(self._on_telemetry)
+            self._signals.record.connect(self._on_record)
+
+            root = QWidget()
+            self.setCentralWidget(root)
+            main_lay = QVBoxLayout(root)
+
+            # Top Connection Bar
+            top = QHBoxLayout()
+            self._host_in = QLineEdit(host)
+            self._host_in.setFixedWidth(160)
+            self._port_in = QSpinBox()
+            self._port_in.setRange(1, 65535)
+            self._port_in.setValue(port)
+            self._conn_btn = QPushButton('Disconnect')
+            self._conn_btn.clicked.connect(self._toggle_conn)
+            self._status_lbl = QLabel('CONNECTING')
+            self._status_lbl.setStyleSheet('font-weight: bold; padding: 4px 8px;')
+            self._bbox_chk = QCheckBox('Show BBoxes')
+            self._bbox_chk.setChecked(True)
+            self._snap_btn = QPushButton('Save Snapshot')
+            self._snap_btn.clicked.connect(self._save_snapshot)
+
+            top.addWidget(QLabel('Host:'))
+            top.addWidget(self._host_in)
+            top.addWidget(QLabel('Port:'))
+            top.addWidget(self._port_in)
+            top.addWidget(self._conn_btn)
+            top.addWidget(self._status_lbl)
+            top.addStretch()
+            top.addWidget(self._bbox_chk)
+            top.addWidget(self._snap_btn)
+            main_lay.addLayout(top)
+
+            # Middle Splitter: Video (left) + Telemetry/Diagnostics (right)
+            mid_split = QSplitter(Qt.Horizontal)
+
+            self._video_lbl = QLabel('Waiting for video stream...')
+            self._video_lbl.setAlignment(Qt.AlignCenter)
+            self._video_lbl.setMinimumSize(640, 420)
+            self._video_lbl.setStyleSheet('background-color: #0d1117; color: #8b949e; border: 1px solid #30363d;')
+            mid_split.addWidget(self._video_lbl)
+
+            right_w = QWidget()
+            right_lay = QVBoxLayout(right_w)
+            right_lay.setContentsMargins(4, 0, 0, 0)
+
+            # Frame Time & Link Diagnostics
+            diag_grp = QGroupBox('Frame Time & Link Diagnostics')
+            diag_lay = QVBoxLayout(diag_grp)
+            diag_form = QFormLayout()
+            self._lbl_vfps = QLabel('0.0 fps')
+            self._lbl_ifps = QLabel('0.0 fps')
+            self._lbl_bw = QLabel('0.00 Mbps')
+            self._lbl_gap = QLabel('0.0 ms')
+            self._lbl_jit = QLabel('0.0 ms')
+            self._lbl_freeze = QLabel('OK (0 freezes)')
+            diag_form.addRow('Video FPS:', self._lbl_vfps)
+            diag_form.addRow('Infer FPS:', self._lbl_ifps)
+            diag_form.addRow('Bandwidth:', self._lbl_bw)
+            diag_form.addRow('Frame Gap:', self._lbl_gap)
+            diag_form.addRow('Jitter (EMA):', self._lbl_jit)
+            diag_form.addRow('Link Health:', self._lbl_freeze)
+            diag_lay.addLayout(diag_form)
+            self._spark = FrameTimeSparkline()
+            diag_lay.addWidget(self._spark)
+            right_lay.addWidget(diag_grp)
+
+            # Drone & Inspection Telemetry
+            tel_grp = QGroupBox('Drone & Inspection Telemetry')
+            tel_form = QFormLayout(tel_grp)
+            self._lbl_gps = QLabel('0.00000, 0.00000 (0.0 m)')
+            self._lbl_local = QLabel('X: 0.0  Y: 0.0  Z: 0.0 m')
+            self._lbl_yaw = QLabel('0.0°')
+            self._bat_bar = QProgressBar()
+            self._bat_bar.setRange(0, 100)
+            self._lbl_bat_v = QLabel('0.00 V')
+            self._lbl_facade = QLabel('0.00 m  |  Tilt: 0.0°  |  GSD: 0.00 mm/px')
+            self._lbl_prox = QLabel('UNKNOWN')
+            self._lbl_prox.setStyleSheet('font-weight: bold;')
+            tel_form.addRow('GPS (Lat,Lon,Alt):', self._lbl_gps)
+            tel_form.addRow('Local Pos:', self._lbl_local)
+            tel_form.addRow('Heading (Yaw):', self._lbl_yaw)
+            tel_form.addRow('Battery %:', self._bat_bar)
+            tel_form.addRow('Battery Voltage:', self._lbl_bat_v)
+            tel_form.addRow('Facade:', self._lbl_facade)
+            tel_form.addRow('Proximity Alert:', self._lbl_prox)
+            right_lay.addWidget(tel_grp)
+            right_lay.addStretch()
+
+            mid_split.addWidget(right_w)
+            mid_split.setSizes([820, 440])
+
+            # Bottom Splitter: Defect Log Table + Snapshot Preview
+            bot_split = QSplitter(Qt.Horizontal)
+            self._table = QTableWidget(0, 6)
+            self._table.setHorizontalHeaderLabels(['Time', 'Class', 'Conf', 'Length (cm)', 'Area (cm²)', 'UUID'])
+            self._table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+            self._table.setSelectionBehavior(QTableWidget.SelectRows)
+            self._table.itemSelectionChanged.connect(self._on_row_selected)
+            bot_split.addWidget(self._table)
+
+            self._snap_preview = QLabel('Select a defect to preview snapshot')
+            self._snap_preview.setAlignment(Qt.AlignCenter)
+            self._snap_preview.setMinimumWidth(280)
+            self._snap_preview.setStyleSheet('background-color: #0d1117; color: #8b949e; border: 1px solid #30363d;')
+            bot_split.addWidget(self._snap_preview)
+            bot_split.setSizes([920, 340])
+
+            v_split = QSplitter(Qt.Vertical)
+            v_split.addWidget(mid_split)
+            v_split.addWidget(bot_split)
+            v_split.setSizes([560, 220])
+            main_lay.addWidget(v_split)
+
+            self._connect()
+
+        def _connect(self) -> None:
+            if self._client:
+                self._client.stop()
+            self._client = GroundStationWSClient(
+                self._host_in.text().strip(),
+                int(self._port_in.value()),
+                out_dir,
+                on_status=self._signals.status.emit,
+                on_frame=self._signals.frame.emit,
+                on_telemetry=self._signals.telemetry.emit,
+                on_record=self._signals.record.emit,
+            )
+            self._client.start()
+            self._conn_btn.setText('Disconnect')
+
+        def _toggle_conn(self) -> None:
+            if self._client is not None:
+                self._client.stop()
+                self._client = None
+                self._conn_btn.setText('Connect')
+                self._on_status('DISCONNECTED')
+            else:
+                self._connect()
+
+        def _on_status(self, s: str) -> None:
+            self._status_lbl.setText(s)
+            color = '#22c55e' if s == 'CONNECTED' else ('#f59e0b' if 'CONNECT' in s else '#ef4444')
+            self._status_lbl.setStyleSheet(f'font-weight: bold; color: {color}; padding: 4px 8px;')
+
+        def _on_frame(self, jpeg: bytes, dets: list, stats: dict) -> None:
             img = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
-            if img is not None:
-                sx, sy = 480.0 / 640.0, 360.0 / 480.0
+            if img is None:
+                return
+            self._last_bgr = img.copy()
+            if self._bbox_chk.isChecked():
+                h, w = img.shape[:2]
+                sx, sy = w / 640.0, h / 480.0
                 for d in dets:
                     x1, y1, x2, y2 = d.get('bbox_xyxy', [0, 0, 0, 0])
-                    p1 = (int(x1 * sx), int(y1 * sy))
-                    p2 = (int(x2 * sx), int(y2 * sy))
+                    p1, p2 = (int(x1 * sx), int(y1 * sy)), (int(x2 * sx), int(y2 * sy))
                     cv2.rectangle(img, p1, p2, (0, 0, 255), 2)
                     lbl = f"{d.get('class_name')} {d.get('confidence', 0):.2f} L={d.get('length_cm', 0):.1f}cm"
-                    cv2.putText(img, lbl, (p1[0], max(15, p1[1] - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1)
+                    cv2.putText(img, lbl, (p1[0], max(16, p1[1] - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
 
-                # Telemetry & Freeze-Diagnostics HUD
-                now = time.monotonic()
-                v_fps = stats.get('video_fps', 0.0)
-                i_fps = stats.get('infer_fps', 0.0)
-                mbps = stats.get('mbps', 0.0)
-                gap_ms = stats.get('last_gap_ms', 0.0)
-                jitter_ms = stats.get('jitter_ms', 0.0)
-                net_freeze = (now - stats.get('last_net_freeze_t', 0.0)) < 2.0
-
-                cv2.rectangle(img, (4, 4), (476, 56), (0, 0, 0), -1)
-                hud1 = f'VID:{v_fps:4.1f}fps  INF:{i_fps:4.1f}fps  BW:{mbps:4.2f}Mbps  Def:{len(dets)}'
-                hud2 = f'GAP:{gap_ms:4.0f}ms  JIT:{jitter_ms:3.0f}ms  ' + ('[FREEZE: NET/TX]' if net_freeze else '[LINK: OK]')
-                cv2.putText(img, hud1, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 0), 1)
-                cv2.putText(img, hud2, (10, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 0, 255) if net_freeze else (200, 200, 200), 1)
-
-                cv2.imshow('KV260 Live Preview (WS)', img)
-                if cv2.waitKey(1) & 0xFF == ord('q'):
-                    stop_evt.set()
-        elif preview_frames % 30 == 0:
-            print(f'[WS-PREVIEW] Received {preview_frames} frames (defects={len(dets)})')
-    if not headless:
-        cv2.destroyAllWindows()
-
-
-async def _ws_client(host: str, port: int, out_dir: str, stop_evt: threading.Event, headless: bool) -> None:
-    os.makedirs(out_dir, exist_ok=True)
-    uri = f'ws://{host}:{port}/ws'
-    print(f'[WS] Connecting to {uri} ...')
-    latest_defects = []
-    defects_by_stamp: OrderedDict[int, list] = OrderedDict()
-
-    frame_lock = threading.Lock()
-    frame_evt = threading.Event()
-    latest_frame: list = [None]
-    stats = {
-        'video_fps': 0.0,
-        'infer_fps': 0.0,
-        'mbps': 0.0,
-        'last_gap_ms': 0.0,
-        'jitter_ms': 0.0,
-        'last_net_freeze_t': 0.0,
-    }
-    win_t0 = time.monotonic()
-    win_frames = 0
-    win_infers = 0
-    win_bytes = 0
-    prev_frame_t = 0.0
-    ema_gap_ms = 66.0
-
-    render_t = threading.Thread(
-        target=_ws_render_loop,
-        args=(frame_lock, frame_evt, latest_frame, stats, stop_evt, headless),
-        daemon=True,
-    )
-    render_t.start()
-
-    async with websockets.connect(uri, max_size=4 * 1024 * 1024) as ws:
-        sock = ws.transport.get_extra_info('socket')
-        if sock is not None:
-            try:
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except OSError:
-                pass
-        print('[WS] Connected!')
-        while not stop_evt.is_set():
-            try:
-                raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
-            except asyncio.TimeoutError:
-                continue
-            now = time.monotonic()
-            win_bytes += len(raw) if isinstance(raw, (bytes, bytearray)) else len(raw.encode('utf-8'))
-            if now - win_t0 >= 1.0:
-                dt = now - win_t0
-                stats['video_fps'] = win_frames / dt
-                stats['infer_fps'] = win_infers / dt
-                stats['mbps'] = (win_bytes * 8.0) / (dt * 1e6)
-                win_t0 = now
-                win_frames = 0
-                win_infers = 0
-                win_bytes = 0
-            if isinstance(raw, str):
-                try:
-                    msg = json.loads(raw)
-                    if msg.get('type') == 'defects':
-                        win_infers += 1
-                        sn = int(msg.get('stamp_ns', 0))
-                        dets = msg.get('defects', [])
-                        latest_defects = dets
-                        defects_by_stamp[sn] = dets
-                        if len(defects_by_stamp) > 30:
-                            defects_by_stamp.popitem(last=False)
-                except Exception:
-                    pass
-                continue
-            if not isinstance(raw, bytes) or len(raw) < 4:
-                continue
-            (json_len,) = struct.unpack('>I', raw[:4])
-            if json_len == 0 and len(raw) >= 12:
-                win_frames += 1
-                if prev_frame_t > 0.0:
-                    gap_ms = (now - prev_frame_t) * 1000.0
-                    ema_gap_ms = 0.85 * ema_gap_ms + 0.15 * gap_ms
-                    stats['last_gap_ms'] = gap_ms
-                    stats['jitter_ms'] = abs(gap_ms - ema_gap_ms)
-                    if gap_ms > max(180.0, ema_gap_ms * 2.5):
-                        stats['last_net_freeze_t'] = now
-                prev_frame_t = now
-                (sn,) = struct.unpack('>Q', raw[4:12])
-                dets = defects_by_stamp.get(sn, latest_defects)
-                with frame_lock:
-                    latest_frame[0] = (raw[12:], dets)
-                frame_evt.set()
-                continue
-            meta = json.loads(raw[4:4 + json_len].decode('utf-8'))
-            jpeg = raw[4 + json_len:]
-            uuid = meta.get('defect_uuid', 'unknown')
-            if jpeg:
-                snap_path = os.path.join(out_dir, f'{uuid}.jpg')
-                with open(snap_path, 'wb') as f:
-                    f.write(jpeg)
-            print(
-                f"[DEFECT] {meta.get('class_name')} conf={meta.get('confidence', 0):.2f} "
-                f"len={meta.get('length_cm', 0):.1f}cm area={meta.get('area_cm2', 0):.1f}cm2 "
-                f"uuid={uuid[:8]}... bytes={len(jpeg)}"
+            rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+            qimg = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format_RGB888)
+            pix = QPixmap.fromImage(qimg).scaled(
+                self._video_lbl.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
             )
-            ack = json.dumps({
-                'defect_id': uuid,
-                'sha256': meta.get('sha256', ''),
-                'accepted': True,
-            })
-            await ws.send(ack)
+            self._video_lbl.setPixmap(pix)
+
+            self._lbl_vfps.setText(f"{stats.get('video_fps', 0.0):.1f} fps")
+            self._lbl_ifps.setText(f"{stats.get('infer_fps', 0.0):.1f} fps")
+            self._lbl_bw.setText(f"{stats.get('mbps', 0.0):.2f} Mbps")
+            self._lbl_gap.setText(f"{stats.get('last_gap_ms', 0.0):.1f} ms")
+            self._lbl_jit.setText(f"{stats.get('jitter_ms', 0.0):.1f} ms")
+            freeze = stats.get('net_freeze', False)
+            fc = stats.get('freeze_count', 0)
+            self._lbl_freeze.setText(f"{'FREEZE' if freeze else 'OK'} ({fc} freezes)")
+            self._lbl_freeze.setStyleSheet(f"color: {'#ef4444' if freeze else '#22c55e'}; font-weight: bold;")
+            self._spark.set_gaps(list(stats.get('gap_history', [])))
+
+        def _on_telemetry(self, msg: dict) -> None:
+            d = msg.get('drone', {})
+            ins = msg.get('inspection', {})
+            self._lbl_gps.setText(f"{d.get('lat', 0):.6f}, {d.get('lon', 0):.6f} ({d.get('alt_m', 0):.1f} m)")
+            self._lbl_local.setText(f"X: {d.get('x', 0):.2f}  Y: {d.get('y', 0):.2f}  Z: {d.get('z', 0):.2f} m")
+            self._lbl_yaw.setText(f"{d.get('yaw_deg', 0):.1f}°")
+            pct = int(round(d.get('battery_pct', 0)))
+            self._bat_bar.setValue(max(0, min(100, pct)))
+            self._lbl_bat_v.setText(f"{d.get('battery_v', 0):.2f} V")
+            self._lbl_facade.setText(
+                f"{ins.get('facade_dist_m', 0):.2f} m  |  Tilt: {ins.get('tilt_deg', 0):.1f}°  |  "
+                f"GSD: {ins.get('gsd_mm_px', 0):.2f} mm/px"
+            )
+            alert = ins.get('proximity_alert', 'UNKNOWN')
+            self._lbl_prox.setText(alert)
+            c = {'SAFE': '#22c55e', 'WARN': '#f59e0b', 'CRITICAL': '#ef4444'}.get(alert, '#9ca3af')
+            self._lbl_prox.setStyleSheet(f'font-weight: bold; color: {c};')
+
+        def _on_record(self, meta: dict, snap_path: str) -> None:
+            row = 0
+            self._table.insertRow(row)
+            t_str = time.strftime('%H:%M:%S')
+            vals = [
+                t_str,
+                str(meta.get('class_name', '')),
+                f"{meta.get('confidence', 0):.2f}",
+                f"{meta.get('length_cm', 0):.1f}",
+                f"{meta.get('area_cm2', 0):.1f}",
+                str(meta.get('defect_uuid', ''))[:12],
+            ]
+            for col, val in enumerate(vals):
+                item = QTableWidgetItem(val)
+                if col == 0:
+                    item.setData(Qt.UserRole, snap_path)
+                self._table.setItem(row, col, item)
+
+        def _on_row_selected(self) -> None:
+            rows = self._table.selectionModel().selectedRows()
+            if not rows:
+                return
+            snap = self._table.item(rows[0].row(), 0).data(Qt.UserRole)
+            if snap and os.path.exists(snap):
+                pix = QPixmap(snap).scaled(
+                    self._snap_preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
+                )
+                self._snap_preview.setPixmap(pix)
+
+        def _save_snapshot(self) -> None:
+            if self._last_bgr is None:
+                return
+            os.makedirs(out_dir, exist_ok=True)
+            path = os.path.join(out_dir, f'manual_{int(time.time())}.jpg')
+            cv2.imwrite(path, self._last_bgr)
+
+        def closeEvent(self, event) -> None:
+            if self._client:
+                self._client.stop()
+            super().closeEvent(event)
+
+    app = QApplication(sys.argv)
+    app.setStyle('Fusion')
+    win = GroundStationWindow()
+    win.show()
+    sys.exit(app.exec())
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description='KV260 Ground Station Visualizer')
     ap.add_argument('--host', default='100.125.199.11', help='KV260 IP (Tailscale or LAN)')
     ap.add_argument('--ws-port', type=int, default=8765)
-    ap.add_argument('--udp-port', type=int, default=5600)
     ap.add_argument('--out-dir', default='ground_station/received_defects')
-    ap.add_argument('--headless', action='store_true', help='Disable cv2.imshow window')
+    ap.add_argument('--headless', action='store_true', help='Disable GUI window')
     args = ap.parse_args()
 
-    stop_evt = threading.Event()
-    udp_t = threading.Thread(
-        target=_udp_preview_loop, args=(args.udp_port, stop_evt, args.headless), daemon=True
-    )
-    udp_t.start()
-    try:
-        asyncio.run(_ws_client(args.host, args.ws_port, args.out_dir, stop_evt, args.headless))
-    except KeyboardInterrupt:
-        pass
-    finally:
-        stop_evt.set()
+    if args.headless:
+        _run_headless(args.host, args.ws_port, args.out_dir)
+    else:
+        _run_gui(args.host, args.ws_port, args.out_dir)
 
 
 if __name__ == '__main__':

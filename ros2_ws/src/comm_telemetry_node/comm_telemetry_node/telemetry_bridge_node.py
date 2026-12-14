@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import math
 import os
 import socket
 import struct
@@ -15,9 +16,17 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
-from sensor_msgs.msg import Image
+from nav_msgs.msg import Odometry
+from sensor_msgs.msg import BatteryState, Image, NavSatFix
 
-from inspection_interfaces.msg import DefectAck, DefectArray, DefectRecord, LinkHealth
+from inspection_interfaces.msg import (
+    DefectAck,
+    DefectArray,
+    DefectRecord,
+    FacadeGeometry,
+    LinkHealth,
+    ProximityAlert,
+)
 
 _WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
@@ -67,6 +76,11 @@ class TelemetryBridgeNode(Node):
         self.declare_parameter('records_topic', '/inspection/records')
         self.declare_parameter('defects_topic', '/inspection/defects')
         self.declare_parameter('image_topic', '/camera/color/image_raw')
+        self.declare_parameter('facade_topic', '/inspection/facade_geometry')
+        self.declare_parameter('proximity_topic', '/inspection/proximity_alert')
+        self.declare_parameter('battery_topic', '/drone/battery')
+        self.declare_parameter('gps_topic', '/drone/gps')
+        self.declare_parameter('odom_topic', '/drone/odom')
         self.declare_parameter('ws_host', '0.0.0.0')
         self.declare_parameter('ws_port', 8765)
         self.declare_parameter('gs_ip', '127.0.0.1')
@@ -91,6 +105,18 @@ class TelemetryBridgeNode(Node):
         self._ws_preview_lock = threading.Lock()
         self._latest_ws_preview: bytes | None = None
         self._ws_preview_pending = False
+        self._telemetry_lock = threading.Lock()
+        self._telemetry = {
+            'drone': {
+                'lat': 0.0, 'lon': 0.0, 'alt_m': 0.0,
+                'x': 0.0, 'y': 0.0, 'z': 0.0, 'yaw_deg': 0.0,
+                'battery_pct': 0.0, 'battery_v': 0.0,
+            },
+            'inspection': {
+                'facade_dist_m': 0.0, 'tilt_deg': 0.0,
+                'gsd_mm_px': 0.0, 'proximity_alert': 'UNKNOWN',
+            },
+        }
 
         latched_qos = QoSProfile(
             depth=1,
@@ -106,7 +132,23 @@ class TelemetryBridgeNode(Node):
         self.create_subscription(DefectRecord, records_topic, self._on_record, 10)
         self.create_subscription(DefectArray, defects_topic, self._on_defects, 10)
         self.create_subscription(Image, image_topic, self._on_image, qos_profile_sensor_data)
+        self.create_subscription(
+            FacadeGeometry, self.get_parameter('facade_topic').value, self._on_facade, 10
+        )
+        self.create_subscription(
+            ProximityAlert, self.get_parameter('proximity_topic').value, self._on_proximity, 10
+        )
+        self.create_subscription(
+            BatteryState, self.get_parameter('battery_topic').value, self._on_battery, 10
+        )
+        self.create_subscription(
+            NavSatFix, self.get_parameter('gps_topic').value, self._on_gps, 10
+        )
+        self.create_subscription(
+            Odometry, self.get_parameter('odom_topic').value, self._on_odom, 10
+        )
         self.create_timer(1.0, self._publish_health)
+        self.create_timer(0.2, self._broadcast_telemetry)
 
         t = threading.Thread(target=self._run_ws_thread, daemon=True)
         t.start()
@@ -128,6 +170,60 @@ class TelemetryBridgeNode(Node):
         msg.throughput_mbps = 0.0
         msg.packet_loss_pct = 0.0
         self._health_pub.publish(msg)
+
+    def _on_facade(self, msg: FacadeGeometry) -> None:
+        with self._telemetry_lock:
+            ins = self._telemetry['inspection']
+            ins['facade_dist_m'] = round(float(msg.distance_m), 3)
+            ins['tilt_deg'] = round(math.degrees(float(msg.tilt_angle_rad)), 2)
+            ins['gsd_mm_px'] = round(float(msg.gsd_mm_per_px), 3)
+
+    def _on_proximity(self, msg: ProximityAlert) -> None:
+        levels = {0: 'SAFE', 1: 'WARN', 2: 'CRITICAL'}
+        with self._telemetry_lock:
+            self._telemetry['inspection']['proximity_alert'] = levels.get(int(msg.alert_level), 'UNKNOWN')
+
+    def _on_battery(self, msg: BatteryState) -> None:
+        pct = float(msg.percentage)
+        if pct <= 1.0:
+            pct *= 100.0
+        with self._telemetry_lock:
+            self._telemetry['drone']['battery_pct'] = round(pct, 1)
+            self._telemetry['drone']['battery_v'] = round(float(msg.voltage), 2)
+
+    def _on_gps(self, msg: NavSatFix) -> None:
+        with self._telemetry_lock:
+            self._telemetry['drone']['lat'] = round(float(msg.latitude), 7)
+            self._telemetry['drone']['lon'] = round(float(msg.longitude), 7)
+            self._telemetry['drone']['alt_m'] = round(float(msg.altitude), 2)
+
+    def _on_odom(self, msg: Odometry) -> None:
+        p = msg.pose.pose.position
+        q = msg.pose.pose.orientation
+        siny = 2.0 * (q.w * q.z + q.x * q.y)
+        cosy = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+        yaw_deg = math.degrees(math.atan2(siny, cosy))
+        with self._telemetry_lock:
+            d = self._telemetry['drone']
+            d['x'] = round(float(p.x), 2)
+            d['y'] = round(float(p.y), 2)
+            d['z'] = round(float(p.z), 2)
+            d['yaw_deg'] = round(yaw_deg, 1)
+
+    def _broadcast_telemetry(self) -> None:
+        if self._loop is None or not self._ws_clients:
+            return
+        with self._telemetry_lock:
+            payload = {
+                'type': 'telemetry',
+                'stamp_ns': self.get_clock().now().nanoseconds,
+                'drone': dict(self._telemetry['drone']),
+                'inspection': dict(self._telemetry['inspection']),
+            }
+        asyncio.run_coroutine_threadsafe(
+            self._broadcast_ws(json.dumps(payload).encode('utf-8'), opcode=0x1),
+            self._loop,
+        )
 
     def _on_record(self, msg: DefectRecord) -> None:
         jpeg_bytes = b''
