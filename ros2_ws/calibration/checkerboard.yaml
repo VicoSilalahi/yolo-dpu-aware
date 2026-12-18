@@ -1,0 +1,8 @@
+# Kalibr checkerboard target configuration
+# Physical board: 12 x 9 squares => 11 x 8 inner corners
+# Top-left square white, top-right black, bottom-right black, bottom-left white
+target_type: 'checkerboard'
+targetCols: 11
+targetRows: 8
+rowSpacingMeters: 0.0785
+colSpacingMeters: 0.0785
